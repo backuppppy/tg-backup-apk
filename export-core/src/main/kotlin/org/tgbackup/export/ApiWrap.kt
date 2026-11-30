@@ -96,6 +96,20 @@ private fun DocumentMediaType(document: Document): Int = when {
     else -> MediaSettings.Type.File
 }
 
+/**
+ * The parsing of a chat history answer in requestMessagesSlice: regular and service
+ * messages alike (messageService keeps its action, as in tdesktop).
+ */
+internal fun MessagesSliceFromAnswer(context: ParseMediaContext, result: MTPmessages_Messages, mediaFolder: String): MessagesSlice {
+    val (messages, users, chats) = when (result) {
+        is MTPDmessages_messagesNotModified -> error("Unexpected messagesNotModified received.")
+        is MTPDmessages_messages -> Triple(result.vmessages, result.vusers, result.vchats)
+        is MTPDmessages_messagesSlice -> Triple(result.vmessages, result.vusers, result.vchats)
+        is MTPDmessages_channelMessages -> Triple(result.vmessages, result.vusers, result.vchats)
+    }
+    return ParseMessagesSlice(context, messages, users, chats, mediaFolder)
+}
+
 private fun ExtractFullRichMessage(result: MTPmessages_Messages, messageId: Int): MTPRichMessage? {
     var matches = 0
     var richMessage: MTPRichMessage? = null
@@ -597,16 +611,8 @@ class ApiWrap(private val client: MtpClient, private val log: (String) -> Unit =
             -kMessagesSliceLimit,
             kMessagesSliceLimit,
         )
-        val (messages, users, chats) = when (result) {
-            is MTPDmessages_messagesNotModified -> error("Unexpected messagesNotModified received.")
-            is MTPDmessages_messages -> {
-                process.lastSlice = true
-                Triple(result.vmessages, result.vusers, result.vchats)
-            }
-            is MTPDmessages_messagesSlice -> Triple(result.vmessages, result.vusers, result.vchats)
-            is MTPDmessages_channelMessages -> Triple(result.vmessages, result.vusers, result.vchats)
-        }
-        startMessagesSlice(process, ParseMessagesSlice(process.context, messages, users, chats, process.info.relativePath))
+        if (result is MTPDmessages_messages) process.lastSlice = true
+        startMessagesSlice(process, MessagesSliceFromAnswer(process.context, result, process.info.relativePath))
     }
 
     /** startMessagesSlice + resumeMessagesSlice + the custom emoji / file loading. */

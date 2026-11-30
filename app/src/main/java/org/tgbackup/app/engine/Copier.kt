@@ -245,6 +245,9 @@ suspend fun sendCaptionRest(sender: AccountClient, target: Long, rest: Formatted
                 is SendOutcome.Sent -> sent = true
                 is SendOutcome.Failed -> {
                     warn("${r.code} ${r.message}")
+                    // Retrying cannot help; the message is not marked done, so a later start sends it again (a duplicate
+                    // of its media is better than a missing caption).
+                    if (isNoWriteRight(r.message)) throw SenderCannotPost(sender.tag, sender.account.isBot)
                     kotlinx.coroutines.delay(((r.retryAfterSec.takeIf { it > 0 } ?: 3) + 1) * 1000L * (attempt + 1))
                 }
             }

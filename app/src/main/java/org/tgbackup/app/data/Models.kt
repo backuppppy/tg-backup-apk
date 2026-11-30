@@ -67,6 +67,8 @@ data class Config(
     val jobs: List<Job> = emptyList(),
     /** Jobs that were running when the app last stopped; restarted automatically. */
     val autoResume: Set<String> = emptySet(),
+    /** Why a job stopped by itself ("⛔ נעצרה: …"), shown on its card until it is started again or deleted. */
+    val stopReasons: Map<String, String> = emptyMap(),
 )
 
 /** Persistent per-job progress, in Telegram server message ids (the ids shown in t.me links). */

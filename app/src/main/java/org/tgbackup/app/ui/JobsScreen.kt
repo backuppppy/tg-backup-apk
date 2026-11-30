@@ -198,6 +198,9 @@ private fun JobCard(
             // The desktop's card: every message number opens that message in Telegram.
             if (running) {
                 LinkText(phaseText(status.phase), status.lastTargetLink, MaterialTheme.colorScheme.primary)
+            } else if (status.phase.startsWith("⛔")) {
+                // A run that stopped by itself keeps its reason on the card (e.g. a sender that cannot write in the target).
+                Text(status.phase, color = MaterialTheme.colorScheme.error)
             }
             if (status.lastId > 0) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

@@ -783,6 +783,8 @@ class JobRunner(
                             if (!failHandOff) report.failed()
                             return Delivery.Failed
                         }
+                        // Not counted as failed and its position is kept: the run stops, a manual start resumes from it.
+                        if (isNoWriteRight(r.message)) throw SenderCannotPost(sender.tag, sender.account.isBot)
                         if (isCaptionTooLong(r.message)) {
                             val replaced = job.stripLinks && msg.content.caption() != null && !keepOriginal
                             when (captionRetry(upload, replaced, keepOriginal, captionHead != null)) {

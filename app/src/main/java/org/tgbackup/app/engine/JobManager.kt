@@ -116,6 +116,10 @@ class JobManager(
     init {
         // Show saved progress for idle jobs as well.
         store.config.value.jobs.forEach { j -> showSavedProgress(j.id) }
+        // A job that stopped by itself keeps its reason on the card after the app restarts.
+        store.config.value.stopReasons.forEach { (id, reason) ->
+            if (store.config.value.jobs.any { it.id == id }) setStatus(id) { it.copy(phase = reason) }
+        }
     }
 
     /** Shows the saved position and run totals of [jobId] in its status. */
@@ -169,14 +173,11 @@ class JobManager(
         }
         // A job forgotten while it stopped keeps no status.
         if (jobId in _statuses.value) {
-            val phase = stopReasons.remove(jobId) ?: "עצור"
+            val phase = store.config.value.stopReasons[jobId] ?: "עצור"
             setStatus(jobId) { it.copy(running = false, paused = false, phase = phase, runningSince = 0) }
             runCatching { showSavedProgress(jobId) }.onFailure { e -> log.error("[$jobId] ${e.message}") }
         }
     }
-
-    /** Why a run stopped by itself (shown on the card instead of "עצור"). */
-    private val stopReasons = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private fun setStatus(id: String, transform: (JobStatus) -> JobStatus) =
         _statuses.update { it + (id to transform(it[id] ?: JobStatus())) }
@@ -200,7 +201,8 @@ class JobManager(
             return "החשבון ${names.joinToString()} כבר עובד במשימה אחרת"
         }
 
-        store.updateConfig { it.copy(autoResume = it.autoResume + jobId) }
+        // A start by the user clears the reason the job last stopped by itself.
+        store.updateConfig { it.copy(autoResume = it.autoResume + jobId, stopReasons = it.stopReasons - jobId) }
         val paused = pauseFlags.getOrPut(jobId) { MutableStateFlow(false) }
         paused.value = false
 
@@ -271,9 +273,7 @@ class JobManager(
                     // A rule a restart cannot fix (bots only) stops the job with its reason.
                     val rule = botRule(clients.map { it.account }, current.viaTakeout)
                     if (rule != null) {
-                        log.error("[$label] נעצרה: $rule")
-                        stopReasons[jobId] = "⛔ נעצרה: $rule"
-                        store.updateConfig { it.copy(autoResume = it.autoResume - jobId) }
+                        stopFor(jobId, label, rule)
                         break
                     }
                     log.info("[$label] מתחיל…")
@@ -306,6 +306,10 @@ class JobManager(
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: SenderCannotPost) {
+                    // A restart cannot give the sender the right to post: the job stops with the reason.
+                    stopFor(jobId, label, e.reason)
+                    break
                 } catch (e: Throwable) {
                     SentryOnce.exception("job-crash|$jobId|${e::class.java.name}|${e.message}", e) { s -> s.setTag("job", label) }
                     log.error("[$label] ${e.message ?: e::class.simpleName} — מפעיל מחדש בעוד 15 שנ'")
@@ -316,6 +320,17 @@ class JobManager(
         } finally {
             clock.cancel()
             latestClock.cancel()
+        }
+    }
+
+    /**
+     * The run stops by itself with [reason] on the card (saved, so it is shown after a restart as well), and is not
+     * resumed at the next start of the app. The caller ends the run.
+     */
+    internal fun stopFor(jobId: String, label: String, reason: String) {
+        log.error("[$label] נעצרה: $reason")
+        store.updateConfig {
+            it.copy(autoResume = it.autoResume - jobId, stopReasons = it.stopReasons + (jobId to "⛔ נעצרה: $reason"))
         }
     }
 
@@ -429,6 +444,7 @@ class JobManager(
         // Its clock must not write the progress back after it is cleared.
         synchronized(clockLock) { runSegments.remove(jobId) }
         stop(jobId)
+        store.updateConfig { it.copy(stopReasons = it.stopReasons - jobId) }
         synchronized(clockLock) {
             store.clearProgress(jobId)
             _statuses.update { it - jobId }

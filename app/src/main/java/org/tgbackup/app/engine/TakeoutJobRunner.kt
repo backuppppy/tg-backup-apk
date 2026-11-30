@@ -570,6 +570,8 @@ class TakeoutJobRunner(
                         log.warn("[$who] FloodWait ${r.retryAfterSec} שנ' — הבוט נח, הודעה $id עוברת לחשבון עם סשן הייצוא")
                         return BotResult.Rest(System.currentTimeMillis() + r.retryAfterSec * 1000L)
                     }
+                    // A bot that may not post in the target stops the run (it is not handed back message after message).
+                    if (isNoWriteRight(r.message)) throw SenderCannotPost(bot.tag, isBot = true)
                     log.warn("[$who] שליחת הודעה $id נכשלה (${r.code} ${r.message}) — עוברת לחשבון עם סשן הייצוא")
                     return BotResult.HandBack(r.message)
                 }
@@ -610,6 +612,8 @@ class TakeoutJobRunner(
                 reportReupload(w, m, e.reason, e.details, e.cause?.message ?: "")
                 return reupload(w.account, m.vid)
             } catch (e: RpcError) {
+                // Not counted as failed and its position is kept: the run stops, a manual start resumes from it.
+                if (isNoWriteRight(e.type)) throw SenderCannotPost(w.account.tag, w.account.account.isBot)
                 if (e.type != "CHAT_FORWARDS_RESTRICTED") {
                     if (fail(m, who, "${e.code} ${e.type}", ++attempts)) return false
                     continue
@@ -618,6 +622,10 @@ class TakeoutJobRunner(
                 reportReupload(w, m, "restricted-without-check", emptyMap(), "${e.code} ${e.type}")
                 return reupload(w.account, m.vid)
             } catch (e: Exception) {
+                // A failed read of the source (TakeoutCopier.SourceReadFailed) is not a refusal by the target.
+                if (e !is TakeoutCopier.SourceReadFailed && isNoWriteRight(e.message ?: "")) {
+                    throw SenderCannotPost(w.account.tag, w.account.account.isBot)
+                }
                 if (fail(m, who, e.message ?: e.javaClass.simpleName, ++attempts)) return false
             }
         }
@@ -782,6 +790,7 @@ class TakeoutJobRunner(
                             delay((r.retryAfterSec + 1) * 1000L)
                             continue
                         }
+                        if (isNoWriteRight(r.message)) throw SenderCannotPost(account.tag, account.account.isBot)
                         if (isCaptionTooLong(r.message) && captionHead == null) {
                             msg.content.caption()?.let { cleanText(it, job.stripLinks) }?.let { full ->
                                 val (head, rest) = splitFormatted(full, 1024)

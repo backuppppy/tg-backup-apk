@@ -178,6 +178,12 @@ class TakeoutCopier(
         class Skipped(val why: String) : Sent()
     }
 
+    /**
+     * Reading the source again inside [send] failed: an error of the source, not a refusal by the target (the caller
+     * must not read a rights error in it as "cannot write in the target"). Its message is the RpcError's own.
+     */
+    class SourceReadFailed(cause: RpcError) : Exception(cause.message, cause)
+
     /** Telegram refused the file by reference and no unprotected copy of it could be used. */
     class ForwardsRestricted(
         val reason: String,
@@ -302,7 +308,12 @@ class TakeoutCopier(
                     !refreshed && e.type.startsWith("FILE_REFERENCE_") -> {
                         refreshed = true
                         log("file reference of ${current.vid} expired, reading it again")
-                        current = reload(source, current.vid) ?: throw e
+                        val again = try {
+                            reload(source, current.vid)
+                        } catch (r: RpcError) {
+                            throw SourceReadFailed(r)
+                        }
+                        current = again ?: throw e
                     }
                     else -> throw e
                 }
