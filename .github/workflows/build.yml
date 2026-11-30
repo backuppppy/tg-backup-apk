@@ -34,7 +34,27 @@ jobs:
           GRADLE_OPTS: -Xmx2g
           # The run number is the build number next to the version ("בנייה N"); a local build has none (0).
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
-        run: gradle --no-daemon "-Dorg.gradle.jvmargs=-Xmx10g -Dfile.encoding=UTF-8" :app:assembleRelease
+        run: |
+          # Retry a Gradle run (up to 3 attempts, waits 30 s then 90 s) only when a dependency server answered 429/5xx or the
+          # network failed; a compile error or a failing test fails at once. GRADLE_RETRY_WAIT_TEST shortens the waits for local tests.
+          gradle_retry() {
+            local attempt=1 rc log
+            local -a waits=(30 90)
+            log=$(mktemp)
+            while true; do
+              rc=0
+              "$@" 2>&1 | tee "$log" || rc=${PIPESTATUS[0]}
+              if [ "$rc" -eq 0 ]; then return 0; fi
+              if [ "$attempt" -ge 3 ] || ! grep -Eq 'Received status code (429|5[0-9][0-9])|Could not GET|Could not HEAD|Connection reset|Read timed out|connect timed out|Could not resolve all .*(dependencies|artifacts)' "$log" || grep -Eq 'Compilation error|e: file:|There were failing tests|Test.*FAILED' "$log"; then
+                return "$rc"
+              fi
+              local wait="${GRADLE_RETRY_WAIT_TEST:-${waits[$((attempt - 1))]}}"
+              echo "::warning::Gradle failed on a dependency server or network error (attempt $attempt of 3); retrying in $wait s"
+              sleep "$wait"
+              attempt=$((attempt + 1))
+            done
+          }
+          gradle_retry gradle --no-daemon "-Dorg.gradle.jvmargs=-Xmx10g -Dfile.encoding=UTF-8" :app:assembleRelease
 
       - name: Verify signature
         run: |
