@@ -32,6 +32,8 @@ jobs:
         # raised as well (the runner has 16 GB), also for the Gradle client that prints the log.
         env:
           GRADLE_OPTS: -Xmx2g
+          # The run number is the build number next to the version ("בנייה N"); a local build has none (0).
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: gradle --no-daemon "-Dorg.gradle.jvmargs=-Xmx10g -Dfile.encoding=UTF-8" :app:assembleRelease
 
       - name: Verify signature
@@ -49,14 +51,17 @@ jobs:
           name: tg-backup
           path: out/*.apk
 
-      - name: Attach APK to the matching GitHub release
-        if: github.ref == 'refs/heads/main'
+      - name: Publish the pre-release
+        # Every green main push gets its own Pre-release with the APK; only the build the user names becomes official.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep -oP 'appVersionName = "\K[^"]+' app/build.gradle.kts)
-          if gh release view "v$VERSION" >/dev/null 2>&1; then
-            gh release upload "v$VERSION" out/*.apk --clobber
-          else
-            echo "No release v$VERSION — skipping"
-          fi
+          tag="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "out/tgbackup-${VERSION}-build.${GITHUB_RUN_NUMBER}.apk"
+          gh release create "$tag" "out/tgbackup-${VERSION}-build.${GITHUB_RUN_NUMBER}.apk" \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "גרסת בדיקה ${VERSION} · בנייה ${GITHUB_RUN_NUMBER}" \
+            --notes "בנייה אוטומטית מ-${GITHUB_SHA::7}"
