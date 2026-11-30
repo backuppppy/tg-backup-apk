@@ -47,7 +47,7 @@ jobs:
               rc=0
               "$@" 2>&1 | tee "$log" || rc=${PIPESTATUS[0]}
               if [ "$rc" -eq 0 ]; then rm -f "$log"; return 0; fi
-              if [ "$attempt" -ge 3 ] || ! grep -Eq 'Received status code (429|5[0-9][0-9])|Could not GET|Could not HEAD|Connection reset|Read timed out|connect timed out|Could not resolve all .*(dependencies|artifacts)' "$log" || grep -Eq 'Compilation error|e: file:|There were failing tests|Test.*FAILED' "$log"; then
+              if [ "$attempt" -ge 3 ] || ! grep -Eq 'Received status code (429|5[0-9][0-9])|Could not GET|Could not HEAD|Connection reset|Read timed out|connect timed out|Could not resolve all .*(dependencies|artifacts)' "$log" || grep -Eq 'Compilation error|e: file:|There were failing tests|Test > .* FAILED' "$log"; then
                 rm -f "$log"
                 return "$rc"
               fi

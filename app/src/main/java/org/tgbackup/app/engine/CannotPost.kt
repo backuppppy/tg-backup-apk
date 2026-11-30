@@ -10,6 +10,8 @@ private val NO_WRITE_RIGHT = listOf(
     "CHAT_GUEST_SEND_FORBIDDEN",
     "USER_BANNED_IN_CHANNEL",
     "CHANNEL_PUBLIC_GROUP_NA",
+    // The sender was removed from the target (or it became private to it): it cannot write there any more.
+    "CHANNEL_PRIVATE",
     "Have no rights to send",
     "Have no write access to the chat",
     "Not enough rights",

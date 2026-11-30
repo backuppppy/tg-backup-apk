@@ -11,6 +11,7 @@ class CannotPostTest {
         listOf(
             "400: CHAT_WRITE_FORBIDDEN",
             "403 CHAT_WRITE_FORBIDDEN",
+            "400 CHANNEL_PRIVATE",
             "400 CHAT_ADMIN_REQUIRED",
             "403 CHAT_SEND_MEDIA_FORBIDDEN",
             "403 CHAT_SEND_PLAIN_FORBIDDEN",
