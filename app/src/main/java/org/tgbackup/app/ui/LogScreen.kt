@@ -118,7 +118,7 @@ fun SettingsScreen() {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("אודות", style = MaterialTheme.typography.titleMedium)
-                Text("גרסה ${BuildConfig.VERSION_NAME} · TDLib ${TdlClient.TDL_VERSION}", style = MaterialTheme.typography.bodySmall)
+                Text("${versionLabel(BuildConfig.VERSION_NAME, BuildConfig.BUILD_NUMBER)} · TDLib ${TdlClient.TDL_VERSION}", style = MaterialTheme.typography.bodySmall)
                 LinkButton("קבוצת טלגרם", "https://t.me/backuppppy")
                 LinkButton("GitHub", "https://github.com/backuppppy/tg-backup-apk")
             }

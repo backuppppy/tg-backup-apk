@@ -110,7 +110,7 @@ class SenderRotation(
 
 /**
  * Why a job's senders cannot run, or null: a bot only helps send (it cannot read a chat's history), so a job needs a
- * regular account too; and a bot cannot open an export session, so "בלי הורדה" takes regular accounts only.
+ * regular account too. In "בלי הורדה" the regular accounts hold the export sessions and the bots send in turns.
  */
 /** Shown wherever a job has bots only: the editor, the start refusal, and the stopped job's card. */
 const val MSG_BOT_NEEDS_REGULAR = "חובה לצרף גם חשבון רגיל למשימה — בוט לבד לא יכול לקרוא את המקור"
@@ -118,8 +118,6 @@ const val MSG_BOT_NEEDS_REGULAR = "חובה לצרף גם חשבון רגיל ל
 fun botRule(accounts: List<org.tgbackup.app.data.Account>, viaTakeout: Boolean): String? = when {
     accounts.isNotEmpty() && accounts.all { it.isBot } ->
         "$MSG_BOT_NEEDS_REGULAR"
-    viaTakeout && accounts.any { it.isBot } ->
-        "העתקה בלי הורדה לא עובדת עם בוטים (טלגרם לא נותן לבוט סשן ייצוא) — הסר את הבוט או כבה את \"בלי הורדה\""
     else -> null
 }
 

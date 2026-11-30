@@ -5,10 +5,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-val appVersionName = "2.2.36"
+val appVersionName = "2.2.37"
 // The old Python/buildozer builds used large generated version codes, so this
 // stays above them to let the new APK install as an update over the old one.
-val appVersionCode = 2_000_022_036
+val appVersionCode = 2_000_022_037
+// The CI run number ("בנייה N" next to the version); 0 for a local build.
+val appBuildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
 
 android {
     namespace = "org.tgbackup.app"
@@ -20,6 +22,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
+        buildConfigField("int", "BUILD_NUMBER", appBuildNumber.toString())
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -55,6 +58,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests.all { it.useJUnitPlatform() }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -87,4 +94,6 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+
+    testImplementation(kotlin("test"))
 }

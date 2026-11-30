@@ -82,7 +82,7 @@ private fun AppRoot() {
             var tab by rememberSaveable { mutableIntStateOf(0) }
             CompositionLocalProvider(LocalToast provides toast) {
                 Scaffold(
-                    topBar = { TopAppBar(title = { Text("TG Backup  v${BuildConfig.VERSION_NAME}") }) },
+                    topBar = { TopAppBar(title = { Text("TG Backup  ${versionLabel(BuildConfig.VERSION_NAME, BuildConfig.BUILD_NUMBER)}") }) },
                     snackbarHost = { SnackbarHost(snackbar) },
                     bottomBar = {
                         NavigationBar {

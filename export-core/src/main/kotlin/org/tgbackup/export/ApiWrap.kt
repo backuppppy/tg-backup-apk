@@ -552,7 +552,26 @@ class ApiWrap(private val client: MtpClient, private val log: (String) -> Unit =
             )
         }
         return try {
-            splitRequest(realSplitIndex, MTPmessages_GetHistory(realPeerInput, offsetId, 0, addOffset, limit, 0, 0, 0))
+            // Not messages.getHistory: in a chat protected from forwarding, getHistory inside
+            // a takeout session returns only the account's own messages, while an empty search
+            // (no q, no from_id) returns all of them (verified 2026-11-26: 3 vs 165,332).
+            splitRequest(
+                realSplitIndex,
+                MTPmessages_Search(
+                    vpeer = realPeerInput,
+                    vq = "",
+                    vfrom_id = null,
+                    vfilter = MTPDinputMessagesFilterEmpty,
+                    vmin_date = 0,
+                    vmax_date = 0,
+                    voffset_id = offsetId,
+                    vadd_offset = addOffset,
+                    vlimit = limit,
+                    vmax_id = 0,
+                    vmin_id = 0,
+                    vhash = 0,
+                ),
+            )
         } catch (e: RpcError) {
             if (e.type == "CHANNEL_PRIVATE" && realPeerInput is MTPDinputPeerChannel && !process.info.onlyMyMessages) {
                 // Perhaps we just left / were kicked from channel.

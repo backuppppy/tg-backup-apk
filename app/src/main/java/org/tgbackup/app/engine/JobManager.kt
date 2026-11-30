@@ -67,12 +67,14 @@ class JobManager(
     private val scope: CoroutineScope,
     /** How often a running job's run time is written to its progress. */
     private val runTick: Long = 10_000,
-    /** How often a running job reads its source's latest id again (refreshLatest). */
-    private val latestTick: Long = 3_600_000,
+    /** How often a running job reads its source's latest id again (refreshLatest): every ten minutes. */
+    private val latestTick: Long = 600_000,
     /** At a run's start, how long to wait before reading the latest id again when the read failed. */
     private val latestRetry: Long = 20_000,
     /** The wall clock of the run time; a test moves it by hand. */
     private val wallClock: () -> Long = System::currentTimeMillis,
+    /** The least time between two reads of the source's latest id that a position past it starts. */
+    private val passRefreshGap: Long = 60_000,
     /** The most of one clock segment that counts as run time: anything longer is the PC asleep. */
     private val maxSegment: Long = MAX_TICKS_PER_SEGMENT * runTick,
     private val exports: () -> ExportManager,
@@ -89,8 +91,15 @@ class JobManager(
     /** Every run not completed yet, with its job: the current ones and stopped ones still cancelling. */
     private val live = ConcurrentHashMap<CoJob, String>()
 
-    /** What a running job does every [latestTick]; a test replaces it. */
+    /** [latestTick], for a test of its default. */
+    internal val latestTickMs: Long get() = latestTick
+
+    /** What a running job does every [latestTick] and when its position passes the latest id; a test replaces it. */
     internal var periodicRefresh: suspend (String) -> Long? = { refreshLatest(it) }
+
+    /** Per job: when its last position-triggered read of the latest id began (wallClock), and which are in flight. */
+    private val passReadAt = ConcurrentHashMap<String, Long>()
+    private val passReading = ConcurrentHashMap.newKeySet<String>()
     private val pauseFlags = ConcurrentHashMap<String, MutableStateFlow<Boolean>>()
 
     /** A run's clock: since when its time is not in Progress.runMillis yet. */
@@ -259,7 +268,7 @@ class JobManager(
                     // Regular accounts first: the first one reads the source, and a bot cannot (see botRule).
                     val clients = current.accountIds.mapNotNull { accounts[it] }.sortedBy { it.account.isBot }
                     if (clients.isEmpty()) error("אף אחד מהחשבונות של המשימה לא מוגדר עם API ID")
-                    // A rule a restart cannot fix (bots only, or a bot with בלי הורדה) stops the job with its reason.
+                    // A rule a restart cannot fix (bots only) stops the job with its reason.
                     val rule = botRule(clients.map { it.account }, current.viaTakeout)
                     if (rule != null) {
                         log.error("[$label] נעצרה: $rule")
@@ -315,7 +324,12 @@ class JobManager(
         override fun position(lastId: Long) {
             setStatus(jobId) { it.copy(lastId = lastId) }
             // The ordered loops read the latest id only once they caught up: a handled message past it is newer.
-            if (lastId > (_statuses.value[jobId]?.latestId ?: 0)) saveLatest(jobId, lastId)
+            if (lastId > (_statuses.value[jobId]?.latestId ?: 0)) {
+                // The position is only the fallback: the source is read for the real latest id (saveRefreshed keeps
+                // the higher of the two), one read at a time and at most once per passRefreshGap.
+                saveLatest(jobId, lastId)
+                refreshPastPosition(jobId)
+            }
         }
         // The runner adds it to Progress.copiedTotal with the message's position.
         override fun copied() = setStatus(jobId) { it.copy(copied = it.copied + 1, copiedTotal = it.copiedTotal + 1) }
@@ -327,6 +341,25 @@ class JobManager(
         override fun failed() = setStatus(jobId) { it.copy(failed = it.failed + 1) }
         override fun sourceInfo(chatId: Long, title: String, isProtected: Boolean) =
             setStatus(jobId) { it.copy(sourceChatId = chatId, sourceTitle = title, isProtected = isProtected) }
+    }
+
+    private fun refreshPastPosition(jobId: String) {
+        val now = wallClock()
+        val last = passReadAt[jobId]
+        if (last != null && now - last < passRefreshGap) return
+        if (!passReading.add(jobId)) return
+        passReadAt[jobId] = now
+        scope.launch {
+            try {
+                periodicRefresh(jobId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("[$jobId] קריאת ID אחרון נכשלה: ${e.message}")
+            } finally {
+                passReading.remove(jobId)
+            }
+        }
     }
 
     /**

@@ -268,7 +268,6 @@ private fun JobDialog(initial: Job, accounts: List<Account>, usedElsewhere: Set<
     val all = MediaType.ALL in chosen
     // A bot only helps send: a job needs a regular account too, and "בלי הורדה" takes regular accounts only.
     val botProblem = botRule(accounts.filter { it.id in selected }, viaTakeout)
-    val hasBot = accounts.any { it.id in selected && it.isBot }
     val copiesNothing = copiesNothing(chosen.toList(), if (all) "" else extensions)
     val valid = source.isNotBlank() && target.isNotBlank() && selected.isNotEmpty() && !copiesNothing && botProblem == null
 
@@ -327,11 +326,8 @@ private fun JobDialog(initial: Job, accounts: List<Account>, usedElsewhere: Set<
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = viaTakeout, onCheckedChange = { viaTakeout = it }, enabled = !hasBot || viaTakeout)
+                    Switch(checked = viaTakeout, onCheckedChange = { viaTakeout = it })
                     Text("  📡 העתקה בלי הורדה (דרך סשן הייצוא)")
-                }
-                if (hasBot && !viaTakeout) {
-                    Text("לא זמין עם בוט: טלגרם לא נותן לבוט סשן ייצוא.", style = MaterialTheme.typography.bodySmall)
                 }
                 botProblem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 if (viaTakeout) {

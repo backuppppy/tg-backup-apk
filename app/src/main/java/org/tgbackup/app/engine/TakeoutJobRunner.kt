@@ -13,6 +13,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.tgbackup.app.data.Job
 import org.tgbackup.app.data.JobMode
 import org.tgbackup.app.data.MediaType
@@ -75,7 +76,11 @@ class TakeoutJobRunner(
     private val filter = job.contentFilter()
     /** Fast mode: the slice size of the wave in progress (for the diagnostics). */
     @Volatile private var waveChunk = DEFAULT_SLICE
-    private val limiters = accounts.associate { it.account.id to RateLimiter(job.perMinuteLimit) }
+    private val limiters = accounts.associate { it.account.id to RateLimiter(senderLimit(job.perMinuteLimit, it.account.isBot)) }
+    /** The accounts with an export session: they read the source and send what the bots cannot. */
+    private val regular = accounts.filter { !it.account.isBot }
+    /** Bots that send ordinary messages in turns with the export session (see [TakeoutTurns]); set in [run]. */
+    private var bots: List<AccountClient> = emptyList()
     private var sourceChatId = 0L
     private var targetChatId = 0L
 
@@ -87,23 +92,23 @@ class TakeoutJobRunner(
     )
 
     suspend fun run() = coroutineScope {
-        for (ac in accounts) {
+        for (ac in regular) {
             if (!ac.isReady) {
                 report.phase("ממתין לחיבור החשבון ${ac.tag}")
                 ac.awaitReady()
             }
         }
         report.phase("מאתר ערוצים")
-        val source = accounts[0].resolveChat(job.source).getOrThrow()
-        val target = accounts[0].resolveChat(job.target).getOrThrow()
+        val source = regular[0].resolveChat(job.source).getOrThrow()
+        val target = regular[0].resolveChat(job.target).getOrThrow()
         report.sourceInfo(source.id, source.title, source.hasProtectedContent)
         sourceChatId = source.id
         targetChatId = target.id
         // An opened chat keeps its loaded messages in TDLib memory, which the re-upload fallback reads.
-        accounts.forEach { it.client.openChat(source.id) }
+        regular.forEach { it.client.openChat(source.id) }
 
-        report.phase(if (accounts.size > 1) "מחבר ${accounts.size} סשני ייצוא" else "מחבר את סשן הייצוא")
-        val workers = accounts.map { ac ->
+        report.phase(if (regular.size > 1) "מחבר ${regular.size} סשני ייצוא" else "מחבר את סשן הייצוא")
+        val workers = regular.map { ac ->
             val client = exports.copyClient(ac.account).getOrElse { e ->
                 error("סשן הייצוא לא מחובר עבור ${ac.tag}: ${e.message}")
             }
@@ -115,6 +120,8 @@ class TakeoutJobRunner(
         }
 
         try {
+            // Inside the try: a stop while waiting for a bot still closes the export sessions.
+            bots = helpingBots(workers[0].src.isNoForwards)
             if (job.startFromId > 0) {
                 store.saveProgress(job.id) { Progress(lastId = job.startFromId - 1, viaTakeout = true, sourceId = source.id).withTotalsOf(it) }
                 clearStartFrom()
@@ -145,12 +152,13 @@ class TakeoutJobRunner(
                 }
             }
 
-            val fast = job.mode == JobMode.FAST && accounts.size > 1
+            val fast = job.mode == JobMode.FAST && regular.size > 1
+            val senders = if (bots.isEmpty()) "${regular.size} חשבונות" else "${regular.size} חשבונות + ${bots.size} בוטים"
             log.info(
                 "[$tag] פעיל בלי הורדה (סשן ייצוא): ${workers[0].src.title} → ${workers[0].dst.title} | " +
-                    "${job.contentLabel()} | ${accounts.size} חשבונות | ${if (fast) "מהיר" else "מסודר"}",
+                    "${job.contentLabel()} | $senders | ${if (fast) "מהיר" else "מסודר"}",
             )
-            if (fast) runFast(workers) else loop(workers[0])
+            if (fast) runFast(workers) else loop(workers[0], newTurns())
         } finally {
             withContext(NonCancellable) { workers.forEach { it.copier.finish() } }
         }
@@ -158,7 +166,7 @@ class TakeoutJobRunner(
 
     // ── Ordered mode: first account only ──────────────────────────────────────
 
-    private suspend fun loop(w: Worker) {
+    private suspend fun loop(w: Worker, turns: TakeoutTurns) {
         var last = store.progress(job.id).lastId
         report.position(last)
         while (true) {
@@ -222,7 +230,7 @@ class TakeoutJobRunner(
                     val kind = TakeoutCopier.kindOf(m)
                     if (!filter.accepts(kind, TakeoutCopier.fileNameOf(m))) log.info("[$tag] דילוג על $id (לא תואם לסינון)")
                     else if (job.skipArabic && containsArabic(m.vmessage)) log.info("[$tag] דילוג על $id (ערבית)")
-                    else if (deliver(w, m)) sent = 1
+                    else if (send(w, turns, m)) sent = 1
                 }
                 last = id.toLong()
                 store.saveProgress(job.id) { it.copy(lastId = last, viaTakeout = true, copiedTotal = it.copiedTotal + sent) }
@@ -235,6 +243,8 @@ class TakeoutJobRunner(
 
     private suspend fun runFast(workers: List<Worker>) = coroutineScope {
         val n = workers.size
+        // Each worker keeps its own turns; the bots are shared, and their limiters keep them under the bot limit.
+        val turns = workers.map { newTurns() }
         var prevWaveEnd = 0L
         var fastStartSent = false
         while (true) {
@@ -353,7 +363,7 @@ class TakeoutJobRunner(
             // Slice k goes to worker k % n; a worker with more than one slice (a wave saved with more accounts) does
             // them one after the other. Progress is kept per slice, so a resumed slice starts where it stopped.
             val results = slices.groupBy { it.index % n }.map { (wi, mine) ->
-                async { mine.map { sl -> sl to rangeWorker(sl.index, workers[wi], sl.start, sl.end, resumed) } }
+                async { mine.map { sl -> sl to rangeWorker(sl.index, workers[wi], turns[wi], sl.start, sl.end, resumed) } }
             }.awaitAll().flatten()
             for ((sl, r) in results) {
                 if (TakeoutDiagnostics.incompleteSlice(r.last, sl.end, r.endedNormally)) {
@@ -371,7 +381,7 @@ class TakeoutJobRunner(
     /** What a slice worker did: its last id, the first id it received (0 = none), messages processed, and whether the loop ended normally (reached [re] or the tail is empty). */
     private class SliceResult(val last: Long, val firstId: Long, val processed: Int, val endedNormally: Boolean)
 
-    private suspend fun rangeWorker(i: Int, w: Worker, rs: Long, re: Long, waveResumed: Boolean): SliceResult {
+    private suspend fun rangeWorker(i: Int, w: Worker, turns: TakeoutTurns, rs: Long, re: Long, waveResumed: Boolean): SliceResult {
         var last = maxOf(rs - 1, store.progress(job.id).workerLast[i] ?: 0)
         var firstId = 0L
         var sent = 0
@@ -435,7 +445,7 @@ class TakeoutJobRunner(
                 if (m is MTPDmessage && filter.accepts(TakeoutCopier.kindOf(m), TakeoutCopier.fileNameOf(m))) {
                     if (job.skipArabic && containsArabic(m.vmessage)) {
                         log.info("[$tag·${w.account.tag}] דילוג על $id (ערבית)")
-                    } else if (deliver(w, m)) {
+                    } else if (send(w, turns, m)) {
                         copied = 1
                     }
                 } else if (m is MTPDmessage) {
@@ -453,9 +463,125 @@ class TakeoutJobRunner(
 
     // ── Delivery ───────────────────────────────────────────────────────────────
 
+    // ── Bots ─────────────────────────────────────────────────────────────────
+
+    /**
+     * The job's bots that can help: each must see the source and the target. A protected source cannot be copied by a
+     * bot at all, so then none takes part. A bot that cannot help is left out; the job runs without it.
+     */
+    private suspend fun helpingBots(sourceProtected: Boolean): List<AccountClient> {
+        val all = accounts.filter { it.account.isBot }
+        if (all.isEmpty()) return all
+        if (sourceProtected) {
+            log.info("[$tag] המקור מוגן מהעברה — הבוטים לא משתתפים, הכל עובר בסשן הייצוא")
+            return emptyList()
+        }
+        return all.filter { bot ->
+            if (!bot.isReady) {
+                report.phase("ממתין לחיבור הבוט ${bot.tag}")
+                withTimeoutOrNull(BOT_READY_MS) { bot.awaitReady() }
+            }
+            if (!bot.isReady) {
+                log.warn("[$tag] הבוט ${bot.tag} לא התחבר תוך דקה — ממשיך בלעדיו")
+                return@filter false
+            }
+            val sees = botSees(bot, sourceChatId, job.source) && botSees(bot, targetChatId, job.target)
+            if (!sees) log.warn("[$tag] הבוט ${bot.tag} לא רואה את המקור או היעד — ממשיך בלעדיו")
+            sees
+        }
+    }
+
+    /**
+     * Whether [bot] can open the chat the regular account resolved to [chatId]: by that id first (the same chat, not
+     * whatever the text resolves to for a bot), then by the job's text [raw] (a public @username the bot can look up
+     * but has not seen by id yet).
+     */
+    private suspend fun botSees(bot: AccountClient, chatId: Long, raw: String): Boolean =
+        bot.resolveChat(chatId.toString()).getOrNull()?.id == chatId || bot.resolveChat(raw).getOrNull()?.id == chatId
+
+    private fun newTurns() = TakeoutTurns(bots.size, job.messagesPerTurn)
+
+    /** Sends [m] by whoever's turn it is (see [TakeoutTurns]); what a bot cannot send goes through [w]'s export session. */
+    private suspend fun send(w: Worker, turns: TakeoutTurns, m: MTPDmessage): Boolean {
+        val who = turns.next(isBlocked(m.vrestriction_reason))
+        if (who == 0) return deliver(w, m)
+        return when (val r = botDeliver(bots[who - 1], m.vid)) {
+            is BotResult.Sent -> r.copied
+            is BotResult.HandBack -> deliver(w, m)
+            is BotResult.Rest -> {
+                turns.rest(who, r.untilMs)
+                deliver(w, m)
+            }
+        }
+    }
+
+    private sealed interface BotResult {
+        /** Done with the message: [copied] is false when it was skipped (empty after cleaning). */
+        data class Sent(val copied: Boolean) : BotResult
+        /** The bot cannot send it: the export session sends it. */
+        data class HandBack(val why: String) : BotResult
+        /** The bot must wait until [untilMs] (a long FloodWait): the export session sends this message. */
+        data class Rest(val untilMs: Long) : BotResult
+    }
+
+    /** Copies message [id] of the source with [bot] over TDLib. */
+    private suspend fun botDeliver(bot: AccountClient, id: Int): BotResult {
+        val who = "$tag·${bot.tag}"
+        val msg = bot.client.getMessage(sourceChatId, id.toLong() shl 20).getOrNull() ?: run {
+            log.info("[$who] הבוט לא קיבל את הודעה $id — עוברת לחשבון עם סשן הייצוא")
+            return BotResult.HandBack("not loaded")
+        }
+        if (msg.restrictionInfo != null) {
+            log.info("[$who] הודעה $id חסומה בטלגרם — עוברת לחשבון עם סשן הייצוא")
+            return BotResult.HandBack("restricted")
+        }
+        val content = Copier.copyContent(msg, job.stripLinks) ?: run {
+            log.info("[$who] דילוג על $id (ריק אחרי ניקוי קישורים)")
+            return BotResult.Sent(copied = false)
+        }
+        var retried = false
+        while (true) {
+            awaitNotPaused()
+            limiters.getValue(bot.account.id).acquire { ms ->
+                report.phase("תקרת ${senderLimit(job.perMinuteLimit, true)} הודעות לדקה לבוט — ממתין ${ms / 1000} שנ'")
+            }
+            report.phase("מעתיק הודעה $id")
+            when (val r = bot.sendAndWait(targetChatId, content, BOT_STUCK_MS)) {
+                is SendOutcome.Sent -> {
+                    report.copied()
+                    report.delivered(targetChatId, r.messageId.serverId())
+                    log.success("[$who] הועתקה הודעה $id")
+                    delay(Random.nextLong(1_400, 3_800))
+                    return BotResult.Sent(copied = true)
+                }
+                is SendOutcome.Failed -> {
+                    if (r.code == AccountClient.SEND_STUCK) {
+                        log.warn("[$who] שליחת הודעה $id נתקעה — הבוט נח, ההודעה עוברת לחשבון עם סשן הייצוא")
+                        return BotResult.Rest(System.currentTimeMillis() + BOT_STUCK_MS)
+                    }
+                    if (r.retryAfterSec in 1..60 && !retried) {
+                        retried = true
+                        log.warn("[$who] FloodWait ${r.retryAfterSec} שנ' — ממתין ומנסה שוב את הודעה $id")
+                        report.phase("FloodWait — ממתין ${r.retryAfterSec} שנ'")
+                        delay((r.retryAfterSec + 1) * 1000L)
+                        continue
+                    }
+                    if (r.retryAfterSec > 0) {
+                        log.warn("[$who] FloodWait ${r.retryAfterSec} שנ' — הבוט נח, הודעה $id עוברת לחשבון עם סשן הייצוא")
+                        return BotResult.Rest(System.currentTimeMillis() + r.retryAfterSec * 1000L)
+                    }
+                    log.warn("[$who] שליחת הודעה $id נכשלה (${r.code} ${r.message}) — עוברת לחשבון עם סשן הייצוא")
+                    return BotResult.HandBack(r.message)
+                }
+            }
+        }
+    }
+
+    // ── Delivery ───────────────────────────────────────────────────────────────
+
     /** Returns true when the message was copied to the target. */
     private suspend fun deliver(w: Worker, m: MTPDmessage): Boolean {
-        val who = if (accounts.size > 1) "$tag·${w.account.tag}" else tag
+        val who = if (regular.size > 1 || bots.isNotEmpty()) "$tag·${w.account.tag}" else tag
         var attempts = 0
         while (true) {
             awaitNotPaused()
@@ -694,5 +820,9 @@ class TakeoutJobRunner(
 
     private companion object {
         const val CHANNEL_SHIFT = 1_000_000_000_000L
+        /** How long a bot that is not connected yet is waited for before the job starts without it. */
+        const val BOT_READY_MS = 60_000L
+        /** A bot's server-side copy still pending after this is cancelled and the message goes through the export session. */
+        const val BOT_STUCK_MS = 90_000L
     }
 }
