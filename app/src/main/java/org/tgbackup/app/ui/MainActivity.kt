@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
@@ -94,13 +95,16 @@ private fun AppRoot() {
                         }
                     },
                 ) { padding ->
-                    Box(Modifier.padding(padding)) {
-                        when (tab) {
-                            0 -> JobsScreen()
-                            1 -> AccountsScreen()
-                            2 -> LogScreen()
-                            4 -> ExportScreen()
-                            else -> SettingsScreen()
+                    Column(Modifier.padding(padding)) {
+                        UpdateBanner(App.instance.updates)
+                        Box(Modifier.weight(1f)) {
+                            when (tab) {
+                                0 -> JobsScreen()
+                                1 -> AccountsScreen()
+                                2 -> LogScreen()
+                                4 -> ExportScreen()
+                                else -> SettingsScreen()
+                            }
                         }
                     }
                     ExportPasswordDialog()

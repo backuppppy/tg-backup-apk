@@ -21,6 +21,7 @@ import org.tgbackup.app.engine.SentryOnce
 import org.tgbackup.app.export.ExportManager
 import org.tgbackup.app.service.BackupService
 import org.tgbackup.app.tg.AccountManager
+import org.tgbackup.app.update.AppUpdater
 
 class App : Application() {
 
@@ -34,6 +35,8 @@ class App : Application() {
     lateinit var jobs: JobManager
         private set
     lateinit var exports: ExportManager
+        private set
+    lateinit var updates: AppUpdater
         private set
 
     override fun onCreate() {
@@ -51,6 +54,9 @@ class App : Application() {
         accounts = AccountManager(filesDir, log)
         jobs = JobManager(store, accounts, log, scope) { exports }
         exports = ExportManager(filesDir, accounts, log)
+        // Official releases only: checked now and once a day while the process lives.
+        updates = AppUpdater(this, log, scope)
+        updates.start()
         if (store.migratedFromLegacy) {
             log.info("ההגדרות יובאו מהגרסה הקודמת. יש להתחבר מחדש לכל חשבון (פעם אחת).")
         }
