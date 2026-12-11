@@ -353,7 +353,7 @@ internal class Wrap(path: String, base: String, stats: Stats?, private val thumb
             is ActionBotAllowed -> when {
                 data.attachMenu -> "You allowed this bot to message you when you added it in the attachment menu."
                 data.fromRequest -> "You allowed this bot to message you in his web-app."
-                data.app.isEmpty() -> "You allowed this bot to message you when you opened " + SerializeHtml(data.app)
+                data.appId != 0L -> "You allowed this bot to message you when you opened " + SerializeHtml(data.app)
                 else -> "You allowed this bot to message you when you logged in on " + SerializeHtml(data.domain)
             }
             is ActionSecureValuesSent -> {

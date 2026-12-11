@@ -109,17 +109,21 @@ class SenderRotation(
 }
 
 /**
- * Why a job's senders cannot run, or null: a bot only helps send (it cannot read a chat's history), so a job needs a
- * regular account too. In "בלי הורדה" the regular accounts hold the export sessions and the bots send in turns.
+ * Why a job's senders cannot run, or null. A job may run with bots only (a bot reads the source by id and finds the
+ * newest one by probing), except in "בלי הורדה": its export session works with a regular account only.
  */
-/** Shown wherever a job has bots only: the editor, the start refusal, and the stopped job's card. */
-const val MSG_BOT_NEEDS_REGULAR = "חובה לצרף גם חשבון רגיל למשימה — בוט לבד לא יכול לקרוא את המקור"
+/** Shown wherever a "בלי הורדה" job has bots only: the editor, the start refusal, and the stopped job's card. */
+const val MSG_BOTS_ONLY_TAKEOUT = "במשימה \"בלי הורדה\" חובה חשבון רגיל — סשן הייצוא עובד רק עם חשבון רגיל"
 
-fun botRule(accounts: List<org.tgbackup.app.data.Account>, viaTakeout: Boolean): String? = when {
-    accounts.isNotEmpty() && accounts.all { it.isBot } ->
-        "$MSG_BOT_NEEDS_REGULAR"
-    else -> null
-}
+fun botRule(accounts: List<org.tgbackup.app.data.Account>, viaTakeout: Boolean): String? =
+    if (viaTakeout && accounts.isNotEmpty() && accounts.all { it.isBot }) MSG_BOTS_ONLY_TAKEOUT else null
+
+/**
+ * The accounts (by index) that stay in a job after the start's check: every regular account (one that did not find a
+ * chat fails the start as before), and a bot only when it [found] the source and the target. Empty = nobody.
+ */
+internal fun dropBotsThatCannotSee(found: List<Boolean>, isBot: List<Boolean>): List<Int> =
+    found.indices.filter { !isBot[it] || found[it] }
 
 /** Telegram lets a bot send about 20 messages a minute in one chat: a bot's per-minute limit is at most that. */
 fun senderLimit(perMinuteLimit: Int, isBot: Boolean): Int =

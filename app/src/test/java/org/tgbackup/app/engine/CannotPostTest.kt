@@ -51,4 +51,24 @@ class CannotPostTest {
         assertEquals("החשבון דנה לא יכול לכתוב ביעד", SenderCannotPost("דנה", isBot = false).reason)
         assertEquals("החשבון דנה לא יכול לכתוב ביעד", SenderCannotPost("דנה", isBot = false).message)
     }
+
+    @Test
+    fun noSenderSeesSourceReason() {
+        assertEquals("אף בוט לא רואה את המקור או את היעד", NoSenderSeesSource().reason)
+        assertEquals("אף בוט לא רואה את המקור או את היעד", NoSenderSeesSource().message)
+    }
+
+    // M4: a bot cannot join by an invite link; its "not found" line says so.
+    @Test
+    fun inviteLinksAreKnown() {
+        assertTrue(isInviteLink("https://t.me/+AbCdEf123"))
+        assertTrue(isInviteLink("t.me/joinchat/AbCdEf"))
+        assertTrue(isInviteLink("https://telegram.me/+xyz"))
+        assertFalse(isInviteLink("@somechannel"))
+        assertFalse(isInviteLink("https://t.me/somechannel"))
+        assertFalse(isInviteLink("-1001234567890"))
+        assertEquals(" — בוט צריך מספר ערוץ או @username, לא קישור הזמנה", inviteLinkHint("https://t.me/+abc", "@x"))
+        assertEquals(" — בוט צריך מספר ערוץ או @username, לא קישור הזמנה", inviteLinkHint("@x", "t.me/joinchat/abc"))
+        assertEquals("", inviteLinkHint("@x", "-100123"))
+    }
 }

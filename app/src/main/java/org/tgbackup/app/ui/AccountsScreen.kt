@@ -146,7 +146,7 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(acc.name.ifBlank { "ללא שם" }, style = MaterialTheme.typography.titleMedium)
             if (acc.isBot) {
-                Text("⚠️ חובה לצרף גם חשבון רגיל למשימה", color = BOT_NOTE_COLOR, style = MaterialTheme.typography.bodySmall)
+                Text("ℹ️ בוט צריך להיות חבר במקור וביעד (מנהל ביעד)", color = BOT_NOTE_COLOR, style = MaterialTheme.typography.bodySmall)
             } else {
                 Text(acc.phone, style = MaterialTheme.typography.bodySmall)
             }
@@ -310,15 +310,15 @@ private fun BotDialog(initial: Account, apiFrom: Account?, onDismiss: () -> Unit
         title = { Text(if (isNew) "🤖 בוט חדש" else "עריכת בוט") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Someone who adds a bot may think a bot alone is enough: the rule comes first.
+                // What a bot needs comes first, before the fields.
                 Text(
-                    "⚠️ בוט לא יכול לעבוד לבד: בכל משימה עם בוט חובה לצרף גם חשבון רגיל. " +
-                        "החשבון הרגיל קורא את המקור, והבוט עוזר לו לשלוח.",
+                    "בוט יכול לעבוד לבד או לעזור לחשבונות רגילים. הוא חייב להיות חבר בערוץ המקור ומנהל עם הרשאת פרסום ביעד. " +
+                        "במשימה \"בלי הורדה\" חובה גם חשבון רגיל.",
                     color = BOT_NOTE_COLOR, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                 )
                 Text(
                     "צריך להוסיף אותו כמנהל בערוץ היעד, וכחבר או מנהל בערוץ המקור. " +
-                        "הוא לא עובד עם \"בלי הורדה\", ושולח עד 20 הודעות בדקה.",
+                        "הוא שולח עד 20 הודעות בדקה.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(name, { name = it }, label = { Text("שם") }, singleLine = true)

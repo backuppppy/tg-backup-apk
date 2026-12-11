@@ -26,6 +26,7 @@ import dev.g000sha256.tdl.dto.UpdateConnectionState
 import dev.g000sha256.tdl.dto.UpdateChatHasProtectedContent
 import dev.g000sha256.tdl.dto.UpdateMessageSendFailed
 import dev.g000sha256.tdl.dto.UpdateMessageSendSucceeded
+import dev.g000sha256.tdl.dto.UpdateNewMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -48,6 +49,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.tgbackup.app.BuildConfig
 import org.tgbackup.app.data.Account
 import org.tgbackup.app.engine.LogBus
+import org.tgbackup.app.engine.ScanResult
+import org.tgbackup.app.engine.pickNextAfter
+import org.tgbackup.app.engine.Probe
+import org.tgbackup.app.engine.isServerMessageId
+import org.tgbackup.app.engine.probeLatestOutcome
+import org.tgbackup.app.engine.scanForward
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.hours
@@ -100,6 +107,9 @@ class AccountClient(
     private val earlySends = ConcurrentHashMap<Long, SendOutcome>()
     private val chatCache = ConcurrentHashMap<String, Chat>()
 
+    /** The newest server id seen in live updates, per chat (a bot's chat has no last message, so this helps find it). */
+    private val maxSeen = ConcurrentHashMap<Long, Long>()
+
     private val _protectionNotices = MutableSharedFlow<ProtectionNotice>(extraBufferCapacity = 64)
 
     /** Every change of a chat's forwarding protection, as TDLib reports it (a running job follows its source's). */
@@ -119,6 +129,13 @@ class AccountClient(
                     is UpdateConnectionState -> connection.record(connectionLabel(update.state))
                     is UpdateChatHasProtectedContent ->
                         _protectionNotices.tryEmit(ProtectionNotice(update.chatId, update.hasProtectedContent))
+                    // Only a message with a real server id: one being sent, a scheduled one or a local one has
+                    // other low bits, and its "server id" may be past the source's newest message.
+                    is UpdateNewMessage -> update.message.let { m ->
+                        if (m.sendingState == null && m.schedulingState == null && isServerMessageId(m.id)) {
+                            maxSeen.merge(m.chatId, m.id.serverId(), ::maxOf)
+                        }
+                    }
                     is UpdateMessageSendSucceeded -> completeSend(update.oldMessageId, SendOutcome.Sent(update.message.id))
                     is UpdateMessageSendFailed -> completeSend(
                         update.oldMessageId,
@@ -355,29 +372,108 @@ class AccountClient(
     }
 
     /**
-     * The source's newest server id. TDLib keeps the chat's last message current from updates, so this is read from
-     * memory; only when it has none is one history page asked from the server.
+     * The first existing server id after [after], up to [latest]. An account reads one history page starting just after
+     * [after] (asked again when TDLib's answer has nothing newer, then Failed); a bot cannot read history, so it reads widening id windows.
      */
-    suspend fun latestServerId(chatId: Long): Long? {
+    suspend fun nextServerIdAfter(
+        chatId: Long,
+        after: Long,
+        latest: Long,
+        /** A bot's search only: the end of each empty window it passed (see scanForward's onWindowEmpty). */
+        onScanned: suspend (Long) -> Unit = {},
+    ): ScanResult {
+        if (account.isBot) {
+            // Each read waits out a 429 (botReadIds) and is cut after a minute (a FLOOD_WAIT TDLib waits out silently):
+            // Failed, with the windows already passed reported through [onScanned], so no outer timeout throws the
+            // whole search away.
+            return scanForward(
+                after,
+                latest,
+                read = { r -> botReadIds(chatId, r) },
+                onWindowEmpty = onScanned,
+            )
+        }
+        // With a negative offset TDLib also returns older messages from before the start point: only newer ones count.
+        // An answer with nothing newer may be partial (from the local database), so it is asked again; still nothing
+        // newer is a failure, never the end of the source (that would skip existing messages).
+        repeat(2) {
+            val ids = when (val r = client.getChatHistory(chatId, (after + 1) shl 20, -10, 11, false)) {
+                is TdlResult.Success -> r.result.messages.filterNotNull().map { it.id.serverId() }
+                is TdlResult.Failure -> return ScanResult.Failed
+            }
+            pickNextAfter(after, latest, ids)?.let { return it }
+        }
+        return ScanResult.Failed
+    }
+
+    /**
+     * The source's newest server id. TDLib keeps the chat's last message current from updates, so this is read from
+     * memory; only when it has none is one history page asked from the server. A bot's chat never has a last message
+     * and a bot cannot read history: it probes id windows upward from [floor] and takes the newest id seen live.
+     */
+    suspend fun latestServerId(
+        chatId: Long,
+        floor: Long = 0,
+        /** A bot only: the most id-window reads of its probe (see probeLatest). */
+        maxReads: Int = 200,
+        /** A bot only: false = a 429 ends a read at once (a caller under its own short timeout). */
+        waitFlood: Boolean = true,
+    ): Long? {
+        if (account.isBot) return botLatest(chatId, floor, maxReads, waitFlood).latest
         client.getChat(chatId).getOrNull()?.lastMessage?.let { return it.id.serverId() }
         val r = client.getChatHistory(chatId, 0, 0, 1, false).getOrNull() ?: return null
         return r.messages.filterNotNull().maxOfOrNull { it.id.serverId() } ?: 0L
     }
 
     /**
-     * The messages with these server ids, oldest first, in one request per 100 ids (getMessages): a job knows which
-     * ids it holds, so it never browses history (that costs Telegram many requests and FLOOD_WAITs). A deleted id is
-     * simply missing from the result.
+     * A bot's probe for the source's newest server id (see probeLatest), with the newest id seen live: [Probe.latest] is
+     * null when nothing was seen, and [Probe.readFailed] tells a failed read (429, timeout, error) from "read and saw
+     * nothing".
+     */
+    suspend fun botLatest(chatId: Long, floor: Long = 0, maxReads: Int = 200, waitFlood: Boolean = true): Probe {
+        val p = probeLatestOutcome(floor, read = { r -> botReadIds(chatId, r, waitFlood) }, maxReads = maxReads)
+        return p.copy(latest = maxOf(p.latest ?: 0, maxSeen[chatId] ?: 0).takeIf { it > 0 })
+    }
+
+    /** The newest server id of [chatId] seen in live updates, 0 when none. */
+    fun newestSeenLive(chatId: Long): Long = maxSeen[chatId] ?: 0
+
+    /**
+     * The messages with these server ids, oldest first, in one request per 100 ids (getMessages, asked one after another:
+     * asked in parallel, a bot got 429 at once): a job knows which ids it holds, so it never browses history (that costs
+     * Telegram many requests and FLOOD_WAITs). A deleted id is simply missing from the result.
      */
     suspend fun messagesByIds(chatId: Long, serverIds: LongRange): Result<List<Message>> {
         val out = ArrayList<Message>()
         for (chunk in serverIds.chunked(100)) {
             when (val r = client.getMessages(chatId, LongArray(chunk.size) { chunk[it] shl 20 })) {
                 is TdlResult.Success -> out += r.result.messages.filterNotNull()
-                is TdlResult.Failure -> return Result.failure(RuntimeException("${r.code}: ${r.message}"))
+                is TdlResult.Failure -> return Result.failure(ReadFailed(r.code, r.message))
             }
         }
         return Result.success(out.distinctBy { it.id }.sortedBy { it.id })
+    }
+
+    /** [messagesByIds]' failure: Telegram's code and message (its text stays "code: message"). */
+    class ReadFailed(val code: Int, val error: String) : RuntimeException("$code: $error")
+
+    /**
+     * A bot's id search read (scanForward and probeLatest): the server ids that exist in [serverIds], or null (Failed).
+     * A 429/FLOOD answer is waited out (its seconds, at most [BOT_FLOOD_WAIT_MAX_S]) and the same range asked again, up
+     * to [BOT_FLOOD_RETRIES] times; any other failure, or a read stuck past [BOT_READ_STUCK_MS], is null at once.
+     * Without [waitFlood] a 429 is null at once too.
+     */
+    private suspend fun botReadIds(chatId: Long, serverIds: LongRange, waitFlood: Boolean = true): List<Long>? {
+        var retries = 0
+        while (true) {
+            val r = withTimeoutOrNull(BOT_READ_STUCK_MS) { messagesByIds(chatId, serverIds) } ?: return null
+            r.getOrNull()?.let { list -> return list.map { it.id.serverId() } }
+            val e = r.exceptionOrNull() as? ReadFailed ?: return null
+            val wait = retryAfter(e.code, e.error)
+            if (!waitFlood || wait <= 0 || retries >= BOT_FLOOD_RETRIES) return null
+            retries++
+            delay(minOf(wait, BOT_FLOOD_WAIT_MAX_S) * 1000L)
+        }
     }
 
     // ── Sending ──────────────────────────────────────────────────────────────
@@ -468,6 +564,15 @@ class AccountClient(
         const val SEND_STUCK = -3
 
         private const val CHANNEL_SHIFT = 1_000_000_000_000L
+
+        /** One read of a bot's id search taking longer than this is stuck: the search ends Failed. */
+        private const val BOT_READ_STUCK_MS = 60_000L
+
+        /** A bot's id search read waits out at most this many 429/FLOOD answers on one range, then fails. */
+        private const val BOT_FLOOD_RETRIES = 3
+
+        /** The longest one 429/FLOOD wait of a bot's id search read, in seconds. */
+        private const val BOT_FLOOD_WAIT_MAX_S = 120
         private val retryRegex = Regex("""retry after (\d+)""", RegexOption.IGNORE_CASE)
 
         fun retryAfter(code: Int, message: String): Int {
