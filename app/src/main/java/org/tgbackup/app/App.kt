@@ -19,6 +19,7 @@ import org.tgbackup.app.engine.JobManager
 import org.tgbackup.app.engine.LogBus
 import org.tgbackup.app.engine.SentryOnce
 import org.tgbackup.app.export.ExportManager
+import org.tgbackup.app.memory.MemoryWatch
 import org.tgbackup.app.service.BackupService
 import org.tgbackup.app.tg.AccountManager
 import org.tgbackup.app.update.AppUpdater
@@ -81,6 +82,12 @@ class App : Application() {
                     }
                 }
             }
+        }
+        // Memory: a reading every minute, Sentry on a step up, and why earlier runs ended (see MemoryWatch).
+        val memory = MemoryWatch(this, log, jobs, accounts, filesDir)
+        scope.launch(Dispatchers.IO) {
+            runCatching { memory.reportPastExits() }
+            memory.run()
         }
         // A foreground service holds the process alive whenever any job runs.
         scope.launch {
