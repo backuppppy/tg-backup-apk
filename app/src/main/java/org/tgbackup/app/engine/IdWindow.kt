@@ -49,8 +49,8 @@ internal fun pickNextAfter(after: Long, latest: Long, ids: List<Long>): ScanResu
 
 /**
  * Where the position goes after an id window that ended at [windowEnd] held no message: to [margin] ids before the next
- * existing message ([next] found past the window; never back below the window's end), to [latest] when nothing exists
- * up to it, else (a failed search) to the window's end as before. A failure never jumps.
+ * existing message ([next] found past the window; never back below the window's end), to [margin] ids before [latest]
+ * when nothing exists up to it, else (a failed search) to the window's end as before. A failure never jumps.
  *
  * [margin]: a regular account finds the next message in one history page, and that page has been seen to leave out
  * ids just below the one it returns (758275 came back while 758273-4 existed). Landing [margin] ids early makes the
@@ -59,7 +59,8 @@ internal fun pickNextAfter(after: Long, latest: Long, ids: List<Long>): ScanResu
  */
 internal fun afterEmptyWindow(windowEnd: Long, latest: Long, next: ScanResult, margin: Int = 0): Long = when (next) {
     is ScanResult.Found -> if (next.id > windowEnd) maxOf(windowEnd, next.id - 1 - margin) else windowEnd
-    ScanResult.NoneUpTo -> maxOf(latest, windowEnd)
+    // The newest message may sit just past what the history page showed: land [margin] early here too (future change 29).
+    ScanResult.NoneUpTo -> maxOf(windowEnd, latest - margin)
     ScanResult.Failed -> windowEnd
 }
 

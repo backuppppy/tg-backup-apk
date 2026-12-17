@@ -104,7 +104,11 @@ class AccountClient(
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
     private val pendingSends = ConcurrentHashMap<Long, CompletableDeferred<SendOutcome>>()
-    private val earlySends = ConcurrentHashMap<Long, SendOutcome>()
+    /**
+     * Answers that came before their waiter registered (a short race), with the time they came. One whose waiter had
+     * already given up (a stuck or timed-out send) is never collected: [completeSend] drops those after [EARLY_KEEP_MS].
+     */
+    private val earlySends = ConcurrentHashMap<Long, Pair<SendOutcome, Long>>()
     private val chatCache = ConcurrentHashMap<String, Chat>()
 
     /** The newest server id seen in live updates, per chat (a bot's chat has no last message, so this helps find it). */
@@ -203,7 +207,11 @@ class AccountClient(
             databaseEncryptionKey = ByteArray(0),
             useFileDatabase = true,
             useChatInfoDatabase = true,
-            useMessageDatabase = false,
+            // On for a regular account: without it TDLib never takes a message out of memory (MessagesManager::
+            // is_message_unload_enabled), and 19 accounts copying for 5 days reached 44.5 GB (17/12/2026). With it, a
+            // message nobody used for a minute leaves memory and comes back from disk when needed (~2 KB on disk per
+            // message, measured). A bot unloads without it (after 30 minutes), so it stays off there.
+            useMessageDatabase = !account.isBot,
             useSecretChats = false,
             apiId = account.apiId,
             apiHash = account.apiHash,
@@ -492,7 +500,7 @@ class AccountClient(
         if (tmp.sendingState == null) return SendOutcome.Sent(tmp.id)
         val waiter = CompletableDeferred<SendOutcome>()
         pendingSends[tmp.id] = waiter
-        earlySends.remove(tmp.id)?.let { early ->
+        earlySends.remove(tmp.id)?.let { (early, _) ->
             pendingSends.remove(tmp.id)
             return early
         }
@@ -534,7 +542,13 @@ class AccountClient(
 
     private fun completeSend(oldId: Long, outcome: SendOutcome) {
         val waiter = pendingSends.remove(oldId)
-        if (waiter != null) waiter.complete(outcome) else earlySends[oldId] = outcome
+        if (waiter != null) {
+            waiter.complete(outcome)
+            return
+        }
+        val now = System.currentTimeMillis()
+        earlySends[oldId] = outcome to now
+        earlySends.entries.removeIf { now - it.value.second > EARLY_KEEP_MS }
     }
 
     // ── Files ────────────────────────────────────────────────────────────────
@@ -554,6 +568,9 @@ class AccountClient(
     }
 
     companion object {
+        /** How long an answer waits in earlySends for its waiter (the race is milliseconds; older = nobody waits). */
+        const val EARLY_KEEP_MS = 120_000L
+
         /** [SendOutcome.Failed] code: no answer for 3 hours; TDLib may still send it, yet it is retried (a duplicate beats a gap). */
         const val SEND_TIMEOUT = -1
 

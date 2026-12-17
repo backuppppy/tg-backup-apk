@@ -197,8 +197,10 @@ class IdWindowTest {
         val last = afterEmptyWindow(5000, 1_008_287, ScanResult.Found(758275), margin = 50)
         val next = idWindow(last, 1_008_287, 50)
         assertTrue(758273L in next && 758274L in next, "window: $next")
-        // Nothing found / failed: unchanged.
-        assertEquals(1_008_287L, afterEmptyWindow(5000, 1_008_287, ScanResult.NoneUpTo, margin = 50))
+        // Nothing found up to latest: the same margin before latest (future change 29), never below the window.
+        assertEquals(1_008_287L - 50, afterEmptyWindow(5000, 1_008_287, ScanResult.NoneUpTo, margin = 50))
+        assertEquals(1_008_260L, afterEmptyWindow(1_008_260, 1_008_287, ScanResult.NoneUpTo, margin = 50))
+        // Failed: unchanged.
         assertEquals(5000L, afterEmptyWindow(5000, 1_008_287, ScanResult.Failed, margin = 50))
     }
 

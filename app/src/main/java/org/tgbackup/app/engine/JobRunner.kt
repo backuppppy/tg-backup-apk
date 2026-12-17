@@ -184,8 +184,9 @@ class JobRunner(
         if (stay.isEmpty()) throw NoSenderSeesSource()
         accounts = stay.map { accounts[it] }
         val chats = stay.map { found[it]!! }
-        // An opened chat keeps its loaded messages in TDLib memory, which copying relies on.
-        accounts.forEachIndexed { i, ac -> ac.client.openChat(chats[i].source.id) }
+        // No openChat: TDLib never unloads the messages of an opened chat, and a job that ran for days kept every message
+        // it read in memory (17/12/2026: 44.5 GB, then the program died). Reading and sending need no opened chat; a
+        // message TDLib unloaded comes back from its message database.
         val source = chats[0].source
         sourceId = source.id
         sourceTitle = source.title
@@ -263,6 +264,10 @@ class JobRunner(
             log.warn("[$tag · ${ac.tag}] הבוט לא רואה הודעות במקור — יוצא מהמשימה")
             return null
         }
+        // The probe's newest id exists: saved as "מתוך", the run copies up to it at once instead of probing again first
+        // (a second probe met FLOOD_WAITs: about 2 minutes before the first copy; future change 30). A newer one is
+        // looked for once the run reaches it.
+        probe.latest?.takeIf { it > store.progress(job.id).latestId }?.let { report.latest(it) }
         return Pair2(src, dst)
     }
 
@@ -722,6 +727,11 @@ class JobRunner(
     private fun logJump(first: Long, readUpTo: Long, jump: Long, latest: Long, next: ScanResult) {
         if (jump <= readUpTo) return
         when {
+            next == ScanResult.NoneUpTo && jump < latest ->
+                log.info(
+                    "[$tag] מספרים $first–$jump לא קיימים במקור — אין הודעה עד $latest; " +
+                        "קורא לפי מספר מ-${jump + 1} כדי לא לפספס הודעות סמוכות",
+                )
             next == ScanResult.NoneUpTo ->
                 log.info("[$tag] מספרים $first–$latest לא קיימים במקור — הגעתי לסוף, ממתין להודעות חדשות")
             next is ScanResult.Found && next.id > jump + 1 ->

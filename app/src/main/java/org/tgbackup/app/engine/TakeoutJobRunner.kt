@@ -104,8 +104,7 @@ class TakeoutJobRunner(
         report.sourceInfo(source.id, source.title, source.hasProtectedContent)
         sourceChatId = source.id
         targetChatId = target.id
-        // An opened chat keeps its loaded messages in TDLib memory, which the re-upload fallback reads.
-        regular.forEach { it.client.openChat(source.id) }
+        // No openChat (see JobRunner): an opened chat kept every message read in TDLib's memory for the whole run.
 
         report.phase(if (regular.size > 1) "מחבר ${regular.size} סשני ייצוא" else "מחבר את סשן הייצוא")
         val workers = regular.map { ac ->
