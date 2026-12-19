@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.tgbackup.app.tg.AuthUi
 import org.tgbackup.app.data.Store
@@ -21,7 +22,10 @@ import org.tgbackup.app.engine.SentryOnce
 import org.tgbackup.app.export.ExportManager
 import org.tgbackup.app.memory.MemoryWatch
 import org.tgbackup.app.service.BackupService
+import org.tgbackup.app.tg.AccountClient
 import org.tgbackup.app.tg.AccountManager
+import java.util.Collections
+import java.util.WeakHashMap
 import org.tgbackup.app.update.AppUpdater
 
 class App : Application() {
@@ -66,14 +70,23 @@ class App : Application() {
         scope.launch {
             store.config.map { it.accounts }.distinctUntilChanged().collect { accounts.sync(it) }
         }
-        // The source's latest id of every job ("מתוך Y" on its card), read without running it: whenever an account
-        // of the job logs in (which is also how a saved session comes back after launch).
+        // The source's latest id of every job ("מתוך Y" on its card), read without running it: once per client
+        // instance, when it first logs in (which is also how a saved session comes back after launch, and a refreshed
+        // one after its refresh). A map change (another account's refresh) does not read again for instances already
+        // handled.
+        val readyHandled = Collections.newSetFromMap(WeakHashMap<AccountClient, Boolean>())
         scope.launch {
             accounts.clients.collectLatest { clients ->
                 coroutineScope {
                     clients.forEach { (id, client) ->
+                        if (synchronized(readyHandled) { client in readyHandled }) return@forEach
                         launch {
-                            client.auth.map { it is AuthUi.Ready }.distinctUntilChanged().filter { it }.collect {
+                            client.auth.first { it is AuthUi.Ready }
+                            if (!synchronized(readyHandled) { readyHandled.add(client) }) return@launch
+                            // In the app scope: the next map change must not cancel it. After the account's refresh,
+                            // whose gate is still open when the new instance becomes ready.
+                            scope.launch {
+                                accounts.awaitIdle(listOf(id))
                                 store.config.value.jobs.filter { id in it.accountIds }.forEach { j ->
                                     launch { runCatching { jobs.refreshLatest(j.id) } }
                                 }

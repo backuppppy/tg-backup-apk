@@ -111,7 +111,15 @@ class JobManager(
     private val pauseFlags = ConcurrentHashMap<String, MutableStateFlow<Boolean>>()
 
     /** Refreshes accounts already begun by [beginAccounts]; a test replaces it. */
-    internal var refreshAccounts: suspend (List<String>, String) -> Unit = { ids, reason -> accounts.runRefresh(ids, reason) }
+    internal var refreshAccounts: suspend (List<String>, String) -> Unit = { ids, reason -> accounts.runRefresh(ids, reason, ::isAccountBusy) }
+
+    /**
+     * True when a running job (or a run still cancelling) uses account [id]: the same check as the one that opens a
+     * refresh after a stop, so a refresh queued behind others is skipped once a user start takes its account.
+     */
+    private fun isAccountBusy(id: String): Boolean = synchronized(clockLock) {
+        store.config.value.jobs.any { (isRunning(it.id) || live.containsValue(it.id)) && id in it.accountIds }
+    }
 
     /** Opens a refresh for each account that can have one; returns those. A test replaces it. */
     internal var beginAccounts: (List<String>) -> List<String> = { accounts.beginRefresh(it) }
@@ -542,6 +550,22 @@ class JobManager(
      * job was deleted or got another source meanwhile.
      */
     suspend fun refreshLatest(jobId: String): Long? {
+        // One read per job at a time: a caller that comes while one runs gets null (its loop tries again later).
+        if (!latestReading.add(jobId)) return null
+        try {
+            return readLatest(jobId)
+        } finally {
+            latestReading.remove(jobId)
+        }
+    }
+
+    /** Jobs whose latest id [refreshLatest] is reading now. */
+    private val latestReading = ConcurrentHashMap.newKeySet<String>()
+
+    /** The read behind [refreshLatest]; a test replaces it. */
+    internal var readLatest: suspend (String) -> Long? = { readLatestNow(it) }
+
+    private suspend fun readLatestNow(jobId: String): Long? {
         val job = store.config.value.jobs.firstOrNull { it.id == jobId } ?: return null
         // The source as it was when the read began: a result for it is not the latest id of a source set since.
         val source = job.source

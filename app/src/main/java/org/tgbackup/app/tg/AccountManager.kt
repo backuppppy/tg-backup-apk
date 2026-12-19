@@ -31,6 +31,15 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     /** Open and stuck refreshes per account id (in memory only: a restart forgets a stuck account). */
     val gate = RefreshGate<String>()
 
+    /** Set when the app is closing: a refresh that already closed an instance does not open a new one. */
+    @Volatile
+    var shuttingDown = false
+        private set
+
+    fun beginShutdown() {
+        shuttingDown = true
+    }
+
     private fun dirFor(id: String) = File(rootDir, "tdlib/$id")
 
     operator fun get(id: String): AccountClient? = _clients.value[id]
@@ -75,7 +84,6 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         _clients.value = _clients.value + (id to fresh)
     }
 
-    /** Removes on-disk data for an account that was deleted from the config. */
     /** One line with every account's instance activity; empty when there are no clients. */
     fun usageLine(now: Long = System.currentTimeMillis()): String {
         val all = clients.value.values
@@ -83,6 +91,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         return "פעילות חשבונות: " + all.joinToString(" | ") { "${it.tag}: ${it.usage.describe(now)}" }
     }
 
+    /** Removes on-disk data for an account that was deleted from the config. */
     suspend fun purge(id: String) = mutex.withLock {
         if (leftAloneWhileStuck(id, "מחיקה")) return@withLock
         _clients.value[id]?.let { it.logOutAndClose(); it.dispose() }
@@ -107,15 +116,17 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     /**
      * Refreshes each of [ids] (already opened by [beginRefresh]) one by one, and always finishes its gate entry,
-     * also on an error or a cancellation (an id not reached is finished as [RefreshResult.Skipped]).
+     * also on an error or a cancellation (an id not reached is finished as [RefreshResult.Skipped]). An id for which
+     * [isBusy] is true when its turn comes (a job started using it meanwhile) is skipped, so a user start never waits
+     * for the rest of the queue.
      */
-    suspend fun runRefresh(ids: List<String>, reason: String) {
+    suspend fun runRefresh(ids: List<String>, reason: String, isBusy: (String) -> Boolean = { false }) {
         val remaining = LinkedHashSet(ids)
         var anyDone = false
         try {
             for (id in ids.distinct()) {
                 remaining.remove(id) // from here on [refreshOne] finishes it
-                val result = withContext(NonCancellable) { refreshOne(id, reason) }
+                val result = withContext(NonCancellable) { refreshOne(id, reason, isBusy) }
                 if (result == RefreshResult.Done) anyDone = true
             }
         } finally {
@@ -129,10 +140,17 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         }
     }
 
-    private suspend fun refreshOne(id: String, reason: String): RefreshResult {
+    private suspend fun refreshOne(id: String, reason: String, isBusy: (String) -> Boolean): RefreshResult {
         var result = RefreshResult.Failed
         try {
-            result = mutex.withLock { refreshLocked(id, reason) }
+            result = mutex.withLock {
+                if (isBusy(id)) {
+                    log.info("[${_clients.value[id]?.tag ?: id}] 🔄 דילוג על רענון — משימה התחילה להשתמש בחשבון")
+                    RefreshResult.Skipped
+                } else {
+                    refreshLocked(id, reason)
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -160,16 +178,24 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
         log.info("[${old.tag}] 🔄 רענון — סיבה: $reason | ${old.usage.describe(now)} | זיכרון לפני: ${memory()}")
         old.setRefreshStep("סוגר")
-        if (!old.closeForRefresh()) {
-            old.setRefreshStep("נתקע — לא נסגר")
-            log.error("[${old.tag}] 🔄 החשבון לא נסגר תוך 10 דק' — לא נפתח מופע חדש; לא ינסה שוב עד הפעלה מחדש")
-            SentryOnce.message("refresh-stuck|$id", "refresh stuck: account did not close", SentryLevel.WARNING)
+        if (!old.closeForRefresh(CLOSE_WAIT_MS)) {
+            // Its auth now says it is stuck (and it is never ready again), so the step label is dropped.
+            old.setRefreshStep(null)
+            reportStuck(old.tag, id)
             return RefreshResult.Stuck
         }
         val closedSec = (System.currentTimeMillis() - now) / 1000
 
+        if (shuttingDown) {
+            _clients.value = _clients.value - id
+            log.info("[${old.tag}] 🔄 התוכנה נסגרת — לא נפתח מופע חדש")
+            return RefreshResult.Skipped
+        }
+
+        var created: AccountClient? = null
         val fresh = try {
             AccountClient(old.account, dirFor(id), log, old.chatCacheSnapshot()).also {
+                created = it
                 it.setRefreshStep("פותח מחדש")
                 it.start()
                 _clients.value = _clients.value + (id to it)
@@ -177,9 +203,18 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            // The old instance really closed, so dropping it is safe: the next sync opens a new one.
-            _clients.value = _clients.value - id
             log.error("[${old.tag}] 🔄 פתיחה מחדש נכשלה: ${e.message ?: e::class.simpleName}")
+            val half = created
+            if (half != null && !half.closeForRefresh(CLOSE_WAIT_MS)) {
+                // The new instance may have opened the database and did not close: keep it, so nothing opens another.
+                half.setRefreshStep(null)
+                _clients.value = _clients.value + (id to half)
+                reportStuck(old.tag, id)
+                return RefreshResult.Stuck
+            }
+            // Nothing is open on the directory any more, so dropping the account is safe.
+            _clients.value = _clients.value - id
+            log.error("[${old.tag}] 🔄 פתיחה מחדש נכשלה — החשבון יחזור אחרי הפעלה מחדש של התוכנה או שינוי בהגדרות החשבון")
             return RefreshResult.Failed
         }
         log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
@@ -197,5 +232,14 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק'")
             RefreshResult.Failed
         }
+    }
+
+    private fun reportStuck(tag: String, id: String) {
+        log.error("[$tag] 🔄 החשבון לא נסגר תוך 10 דק' — לא נפתח מופע חדש; לא ינסה שוב עד הפעלה מחדש")
+        SentryOnce.message("refresh-stuck|$id", "refresh stuck: account did not close", SentryLevel.WARNING)
+    }
+
+    private companion object {
+        const val CLOSE_WAIT_MS = 600_000L
     }
 }

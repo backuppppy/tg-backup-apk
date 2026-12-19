@@ -153,9 +153,11 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
             }
 
             // ── Regular (TDLib) session ──────────────────────────────────────
-            val regularColor = when (auth) {
-                is AuthUi.Ready -> MaterialTheme.colorScheme.secondary
-                is AuthUi.Unsupported -> MaterialTheme.colorScheme.error
+            // While refreshing the old instance may still be Ready: not green then (as when not logged in).
+            val regularColor = when {
+                refreshStep != null -> MaterialTheme.colorScheme.onSurface
+                auth is AuthUi.Ready -> MaterialTheme.colorScheme.secondary
+                auth is AuthUi.Unsupported -> MaterialTheme.colorScheme.error
                 else -> MaterialTheme.colorScheme.onSurface
             }
             val regularText = refreshStep?.let { step -> if (acc.isBot) "🤖 בוט: 🔄 מתרענן — $step" else "📱 סשן רגיל: 🔄 מתרענן — $step" }
@@ -164,8 +166,8 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
             Text(regularText, color = regularColor)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
-            // ── Export (MTProto) session (a bot has none) ────────────────────
-            if (auth is AuthUi.Ready && !acc.isBot) {
+            // ── Export (MTProto) session (a bot has none; hidden while refreshing: its login needs TDLib) ──
+            if (auth is AuthUi.Ready && !acc.isBot && refreshStep == null) {
                 val now = (System.currentTimeMillis() / 1000).toInt()
                 val availAt = exportPrefs.availableAt[acc.id] ?: 0
                 val (exportText, exportColor) = when {
@@ -222,7 +224,7 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
             }
 
             // ── Export session buttons ───────────────────────────────────────
-            if (auth is AuthUi.Ready && !acc.isBot) {
+            if (auth is AuthUi.Ready && !acc.isBot && refreshStep == null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     when {
                         exportLoggedIn == false -> OutlinedButton(enabled = !exportBusy, onClick = {

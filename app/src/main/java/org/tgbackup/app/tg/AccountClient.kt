@@ -136,6 +136,13 @@ class AccountClient(
         _refreshStep.value = step
     }
 
+    /**
+     * Set by [closeForRefresh] before it closes TDLib: from then on this instance is never [isReady] again, even
+     * while TDLib is still Closing (that state does not change [auth]), so no job takes it.
+     */
+    @Volatile
+    private var retiring = false
+
     /** The newest server id seen in live updates, per chat (a bot's chat has no last message, so this helps find it). */
     private val maxSeen = ConcurrentHashMap<Long, Long>()
 
@@ -209,6 +216,7 @@ class AccountClient(
                     "${u.firstName} ${u.lastName}".trim() + user
                 } ?: tag
                 _lastError.value = null
+                if (retiring) return@launch
                 _auth.value = AuthUi.Ready(display)
                 log.success("[$tag] מחובר לטלגרם כ-$display")
             }
@@ -288,11 +296,16 @@ class AccountClient(
      * left alone and the caller must not open another instance on [baseDir].
      */
     suspend fun closeForRefresh(maxWaitMs: Long = 600_000, logEveryMs: Long = 30_000): Boolean {
+        retiring = true
         client.close()
         val start = System.currentTimeMillis()
         while (true) {
             val elapsed = System.currentTimeMillis() - start
-            if (elapsed >= maxWaitMs) return false
+            if (elapsed >= maxWaitMs) {
+                // Still open (maybe Closing forever): show it as not logged in, so waitSend/awaitReady/jobs see that.
+                _auth.value = AuthUi.Unsupported("🔄 החשבון נתקע בסגירה — יחזור אחרי הפעלה מחדש של התוכנה")
+                return false
+            }
             val slice = minOf(logEveryMs, maxWaitMs - elapsed)
             if (withTimeoutOrNull(slice) { closedSignal.await() } != null) break
             _refreshStep.value = "ממתין לסגירה"
@@ -309,7 +322,7 @@ class AccountClient(
 
     suspend fun awaitReady() = auth.first { it is AuthUi.Ready }
 
-    val isReady: Boolean get() = _auth.value is AuthUi.Ready
+    val isReady: Boolean get() = !retiring && _auth.value is AuthUi.Ready
 
     // ── Chats ────────────────────────────────────────────────────────────────
 
