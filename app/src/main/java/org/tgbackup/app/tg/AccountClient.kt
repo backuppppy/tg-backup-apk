@@ -295,7 +295,7 @@ class AccountClient(
      * [logEveryMs]. True once closed (the scope is cancelled then). False after [maxWaitMs] without it: the scope is
      * left alone and the caller must not open another instance on [baseDir].
      */
-    suspend fun closeForRefresh(maxWaitMs: Long = 600_000, logEveryMs: Long = 30_000): Boolean {
+    suspend fun closeForRefresh(maxWaitMs: Long = 600_000, logEveryMs: Long = 30_000, onWaiting: () -> Unit = {}): Boolean {
         retiring = true
         client.close()
         val start = System.currentTimeMillis()
@@ -309,6 +309,7 @@ class AccountClient(
             val slice = minOf(logEveryMs, maxWaitMs - elapsed)
             if (withTimeoutOrNull(slice) { closedSignal.await() } != null) break
             _refreshStep.value = "ממתין לסגירה"
+            onWaiting()
             val waited = (System.currentTimeMillis() - start) / 1000
             if (waited * 1000 < maxWaitMs) {
                 val m = waited / 60

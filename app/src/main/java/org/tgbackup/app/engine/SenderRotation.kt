@@ -93,6 +93,17 @@ class SenderRotation(
         restUntil[index] = untilMs
     }
 
+    /** The FloodWait end and the hot window's end of [index] (for [RunMemory]). */
+    @Synchronized
+    fun stateOf(index: Int): Pair<Long, Long> = busyUntil[index] to hotUntil[index]
+
+    /** Puts back what an earlier rotation knew of [index] (see [RunMemory]); never shortens what this one has. */
+    @Synchronized
+    fun restore(index: Int, busyUntil: Long, hotUntil: Long) {
+        this.busyUntil[index] = maxOf(this.busyUntil[index], busyUntil)
+        this.hotUntil[index] = maxOf(this.hotUntil[index], hotUntil)
+    }
+
     @Synchronized
     fun isHot(index: Int): Boolean = now() < hotUntil[index]
 

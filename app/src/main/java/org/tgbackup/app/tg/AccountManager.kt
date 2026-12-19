@@ -6,7 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -118,19 +120,34 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
      * Refreshes each of [ids] (already opened by [beginRefresh]) one by one, and always finishes its gate entry,
      * also on an error or a cancellation (an id not reached is finished as [RefreshResult.Skipped]). An id for which
      * [isBusy] is true when its turn comes (a job started using it meanwhile) is skipped, so a user start never waits
-     * for the rest of the queue.
+     * for the rest of the queue. [onStep] is called under this manager's mutex: keep it short and non-blocking, and
+     * never call back into this [AccountManager] from it. An exception from it is logged and ignored.
      */
-    suspend fun runRefresh(ids: List<String>, reason: String, isBusy: (String) -> Boolean = { false }) {
+    suspend fun runRefresh(
+        ids: List<String>,
+        reason: String,
+        isBusy: (String) -> Boolean = { false },
+        wants: (AccountUsage, Long) -> Boolean = RefreshPolicy::wantsAfterStop,
+        onStep: (String) -> Unit = {},
+    ): Map<String, RefreshResult> {
         val remaining = LinkedHashSet(ids)
+        val results = LinkedHashMap<String, RefreshResult>()
         var anyDone = false
         try {
             for (id in ids.distinct()) {
+                // A cancelled caller (a stop) ends after the account in hand: the rest finish Skipped below.
+                if (!currentCoroutineContext().isActive) break
                 remaining.remove(id) // from here on [refreshOne] finishes it
-                val result = withContext(NonCancellable) { refreshOne(id, reason, isBusy) }
+                val k = ids.indexOf(id) + 1
+                val result = withContext(NonCancellable) { refreshOne(id, reason, isBusy, wants, onStep, k, ids.size) }
+                results[id] = result
                 if (result == RefreshResult.Done) anyDone = true
             }
         } finally {
-            for (id in remaining) gate.finish(id, RefreshResult.Skipped)
+            for (id in remaining) {
+                gate.finish(id, RefreshResult.Skipped)
+                results.putIfAbsent(id, RefreshResult.Skipped)
+            }
             if (anyDone) {
                 scope.launch {
                     delay(60_000)
@@ -138,9 +155,26 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
                 }
             }
         }
+        return results
     }
 
-    private suspend fun refreshOne(id: String, reason: String, isBusy: (String) -> Boolean): RefreshResult {
+    /** Runs a reporting callback; a failure in it is logged and never breaks the refresh. */
+    internal inline fun safeStep(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("🔄 דיווח שלב נכשל: ${e.message ?: e::class.simpleName}")
+        }
+    }
+
+    fun memorySample(): String = memory()
+
+    private suspend fun refreshOne(
+        id: String, reason: String, isBusy: (String) -> Boolean,
+        wants: (AccountUsage, Long) -> Boolean, onStep: (String) -> Unit, k: Int, n: Int,
+    ): RefreshResult {
         var result = RefreshResult.Failed
         try {
             result = mutex.withLock {
@@ -148,7 +182,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
                     log.info("[${_clients.value[id]?.tag ?: id}] 🔄 דילוג על רענון — משימה התחילה להשתמש בחשבון")
                     RefreshResult.Skipped
                 } else {
-                    refreshLocked(id, reason)
+                    refreshLocked(id, reason, wants, onStep, k, n)
                 }
             }
         } catch (e: CancellationException) {
@@ -166,7 +200,9 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
      * Under [mutex], so no sync/logout/purge can open a second instance on the directory meanwhile. A new instance is
      * opened only after the old one reported a real AuthorizationStateClosed.
      */
-    private suspend fun refreshLocked(id: String, reason: String): RefreshResult {
+    private suspend fun refreshLocked(
+        id: String, reason: String, wants: (AccountUsage, Long) -> Boolean, onStep: (String) -> Unit, k: Int, n: Int,
+    ): RefreshResult {
         val now = System.currentTimeMillis()
         val old = _clients.value[id]
         if (old == null || !old.isReady) return RefreshResult.Skipped
@@ -174,11 +210,12 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             log.info("[${old.tag}] 🔄 דילוג על רענון — יש שליחה פתוחה")
             return RefreshResult.Skipped
         }
-        if (!RefreshPolicy.wantsAfterStop(old.usage, now)) return RefreshResult.Skipped
+        if (!wants(old.usage, now)) return RefreshResult.Skipped
 
         log.info("[${old.tag}] 🔄 רענון — סיבה: $reason | ${old.usage.describe(now)} | זיכרון לפני: ${memory()}")
         old.setRefreshStep("סוגר")
-        if (!old.closeForRefresh(CLOSE_WAIT_MS)) {
+        safeStep { onStep("🔄 רענון: סוגר את ${old.tag} ($k/$n)") }
+        if (!old.closeForRefresh(CLOSE_WAIT_MS, onWaiting = { safeStep { onStep("🔄 רענון: ממתין לסגירת ${old.tag}") } })) {
             // Its auth now says it is stuck (and it is never ready again), so the step label is dropped.
             old.setRefreshStep(null)
             reportStuck(old.tag, id)
@@ -197,6 +234,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             AccountClient(old.account, dirFor(id), log, old.chatCacheSnapshot()).also {
                 created = it
                 it.setRefreshStep("פותח מחדש")
+                safeStep { onStep("🔄 רענון: פותח מחדש את ${old.tag}") }
                 it.start()
                 _clients.value = _clients.value + (id to it)
             }
@@ -220,6 +258,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
 
         fresh.setRefreshStep("ממתין לחיבור")
+        safeStep { onStep("🔄 רענון: ממתין לחיבור ${fresh.tag}") }
         val ready = try {
             withTimeoutOrNull(300_000) { fresh.awaitReady() } != null
         } finally {

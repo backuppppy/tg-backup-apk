@@ -8,10 +8,20 @@ object RefreshPolicy {
     const val AFTER_STOP_WORK_MS = 3_600_000L
     const val AFTER_STOP_HANDLED = 2_000L
     const val MIN_AGE_MS = 600_000L
+    const val PERIODIC_WORK_MS = 43_200_000L
+    const val PERIODIC_HANDLED = 1_000L
+    const val PERIODIC_BACKOFF_MS = 1_800_000L
 
     fun wantsAfterStop(u: AccountUsage, now: Long): Boolean =
         now - u.createdAt >= MIN_AGE_MS && (u.workMs >= AFTER_STOP_WORK_MS || u.handled >= AFTER_STOP_HANDLED)
 }
+
+/** True when some account did [RefreshPolicy.PERIODIC_WORK_MS] of work and handled enough, and the last attempt is old enough. */
+fun RefreshPolicy.periodicDue(usages: List<AccountUsage>, now: Long, lastAttemptAt: Long): Boolean =
+    (lastAttemptAt == 0L || now - lastAttemptAt >= PERIODIC_BACKOFF_MS) &&
+        usages.any { it.workMs >= PERIODIC_WORK_MS && it.handled >= PERIODIC_HANDLED }
+
+fun RefreshPolicy.notFresh(u: AccountUsage, now: Long): Boolean = now - u.createdAt >= MIN_AGE_MS
 
 enum class RefreshResult { Done, Skipped, Stuck, Failed }
 

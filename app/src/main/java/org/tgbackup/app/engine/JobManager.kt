@@ -3,7 +3,9 @@ package org.tgbackup.app.engine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +21,11 @@ import org.tgbackup.app.data.Store
 import org.tgbackup.app.tg.serverId
 import org.tgbackup.app.export.ExportManager
 import org.tgbackup.app.tg.AccountManager
+import org.tgbackup.app.tg.AccountUsage
+import org.tgbackup.app.tg.RefreshPolicy
+import org.tgbackup.app.tg.RefreshResult
+import org.tgbackup.app.tg.notFresh
+import org.tgbackup.app.tg.periodicDue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Job as CoJob
 
@@ -124,6 +131,44 @@ class JobManager(
     /** Opens a refresh for each account that can have one; returns those. A test replaces it. */
     internal var beginAccounts: (List<String>) -> List<String> = { accounts.beginRefresh(it) }
 
+    /**
+     * Refreshes the running job [jobId]'s accounts, already begun by [beginAccounts], at its safe point. The job itself
+     * holds them (another job's start is refused on them), so none is busy. A test replaces it.
+     */
+    internal var refreshPeriodic: suspend (String, List<String>, String) -> Map<String, RefreshResult> = { jobId, ids, reason ->
+        accounts.runRefresh(ids, reason, isBusy = { false }, wants = RefreshPolicy::notFresh, onStep = { step ->
+            // Under the account manager's mutex: only the card. A stopped or deleted job's card is not touched.
+            if (isRunning(jobId) && jobId in _statuses.value) setStatus(jobId) { it.copy(phase = step) }
+        })
+    }
+
+    /** Running jobs whose accounts are to be refreshed at the next safe point (12 work hours). */
+    internal val refreshWanted: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Per job: when its last periodic refresh was tried (or given up); in memory only. */
+    internal val periodicAttemptAt = ConcurrentHashMap<String, Long>()
+
+    /** Per job: since when it is in [refreshWanted] without its safe point having come. */
+    private val wantedSince = ConcurrentHashMap<String, Long>()
+
+    /** Per job: when its periodic refresh ended, until its first copy after it (one log line). */
+    private val resumeSince = ConcurrentHashMap<String, Long>()
+
+    /**
+     * [ids] without the accounts whose refresh got stuck: their old client stays in the map but never gets ready again,
+     * and a runner would wait for it forever. Each one is logged once per run ([warned] is the run's).
+     */
+    internal fun skipStuck(label: String, ids: List<String>, warned: MutableSet<String>): List<String> = ids.filter { id ->
+        if (!accounts.gate.isStuck(id)) return@filter true
+        if (warned.add(id)) {
+            log.warn("[$label] 🔄 החשבון ${accounts[id]?.tag?.ifBlank { null } ?: id} תקוע מאז רענון — המשימה ממשיכה בלעדיו עד הפעלה מחדש של התוכנה")
+        }
+        false
+    }
+
+    /** Called at the head of each round of a run, before its runner; a test throws [RefreshPoint] here as a runner would. */
+    internal var beforeRunner: suspend (String) -> Unit = {}
+
     /** Jobs whose accounts have a refresh scheduled after a stop (one at a time per job). */
     private val refreshPending = ConcurrentHashMap.newKeySet<String>()
 
@@ -174,11 +219,90 @@ class JobManager(
         // The clock writes every runTick, so a longer segment means the PC slept (or the program was frozen)
         // in between: that time is not run time. At most two ticks of it count (the part before the sleep is unknown).
         val counted = (now - seg.since).coerceIn(0, maxSegment)
-        store.config.value.jobs.firstOrNull { it.id == jobId }?.accountIds?.forEach { accounts[it]?.usage?.addWork(counted) }
+        val job = store.config.value.jobs.firstOrNull { it.id == jobId }
+        job?.accountIds?.forEach { accounts[it]?.usage?.addWork(counted) }
+        if (goOn && job != null) {
+            val clients = job.accountIds.mapNotNull { accounts[it] }
+            runCatching { periodicTick(jobId, job.name.ifBlank { job.id }, clients.map { it.usage }, clients.map { it.tag }, now, clients.map { it.account.id }) }
+                .onFailure { e -> log.warn("[$jobId] 🔄 בדיקת רענון נכשלה: ${e.message}") }
+        }
         store.saveProgress(jobId) { it.copy(runMillis = it.runMillis + counted) }
         if (goOn) runSegments[jobId] = Segment(seg.run, now) else runSegments.remove(jobId)
         val total = store.progress(jobId).runMillis
         setStatus(jobId) { it.copy(runMillis = total, runningSince = if (goOn) now else 0) }
+    }
+
+    /**
+     * The running job's periodic check, on each clock tick: a flag that found no safe point in [WANTED_GIVE_UP_MS] is
+     * dropped (tried again after the back-off); otherwise the job is flagged once one of its accounts did 12 hours of
+     * work. An account whose refresh got stuck (by [ids], index for index with [usages]) never counts: it cannot be
+     * refreshed until the program restarts, and each flag rebuilds the runner. Returns true when it flagged the job now.
+     */
+    internal fun periodicTick(
+        jobId: String, label: String, usages: List<AccountUsage>, tags: List<String>, now: Long, ids: List<String>? = null,
+    ): Boolean {
+        if (jobId in refreshWanted) {
+            val since = wantedSince.getOrPut(jobId) { now }
+            if (now - since >= WANTED_GIVE_UP_MS) {
+                refreshWanted.remove(jobId)
+                wantedSince.remove(jobId)
+                periodicAttemptAt[jobId] = now
+                log.warn("[$label] 🔄 רענון בוטל — לא נמצאה נקודה בטוחה תוך שעתיים; ינסה שוב בעוד 30 דק'")
+            }
+            return false
+        }
+        val counted = if (ids == null) usages else usages.filterIndexed { i, _ -> !accounts.gate.isStuck(ids[i]) }
+        if (!RefreshPolicy.periodicDue(counted, now, periodicAttemptAt[jobId] ?: 0)) return false
+        wantedSince[jobId] = now
+        refreshWanted.add(jobId)
+        log.info("[$label] 🔄 רענון נדרש — סיבה: $PERIODIC_REASON | חשבונות: ${tags.joinToString()}")
+        return true
+    }
+
+    /** Drops [jobId]'s periodic refresh state of the run (not [periodicAttemptAt]). */
+    private fun clearRefreshWanted(jobId: String) {
+        refreshWanted.remove(jobId)
+        wantedSince.remove(jobId)
+        resumeSince.remove(jobId)
+    }
+
+    /**
+     * At [jobId]'s safe point (its runner left with [RefreshPoint]): refreshes its accounts and lets its loop go on
+     * with a new runner. Nothing of the job's progress, counters, clock or settings changes; a stop or a delete during
+     * the refresh ends the run here (the refresh of each account still finishes, see AccountManager.runRefresh).
+     */
+    internal suspend fun refreshAtSafePoint(jobId: String, label: String, accountIds: List<String>, memory: RunMemory? = null) {
+        val t0 = wallClock()
+        // From here on the safe point came: the flag and the give-up timer are done with, and the clock's check does
+        // not flag the job again during the refresh (its accounts still have their old usage).
+        refreshWanted.remove(jobId)
+        wantedSince.remove(jobId)
+        periodicAttemptAt[jobId] = t0
+        log.info("[$label] 🔄 זיכרון לפני רענון: ${runCatching { accounts.memorySample() }.getOrElse { "?" }}")
+        var anyDone = false
+        try {
+            val begun = synchronized(clockLock) { beginAccounts(accountIds) }
+            if (begun.isNotEmpty()) anyDone = refreshPeriodic(jobId, begun, PERIODIC_REASON).values.any { it == RefreshResult.Done }
+        } finally {
+            periodicAttemptAt[jobId] = wallClock()
+            refreshWanted.remove(jobId)
+            wantedSince.remove(jobId)
+        }
+        // A stop or a delete during the refresh: the run ends without "going on".
+        currentCoroutineContext().ensureActive()
+        // A caught-up bot probes the new instance in full again.
+        memory?.lastBotProbeAt = 0
+        if (jobId in _statuses.value) {
+            val phase = if (pauseFlags[jobId]?.value == true) "מושהה" else "🔄 רענון: ממשיך…"
+            setStatus(jobId) { it.copy(phase = phase) }
+        }
+        if (!anyDone) {
+            log.info("[$label] 🔄 אין חשבון שהתרענן — ממשיך")
+            return
+        }
+        val secs = (wallClock() - t0) / 1000
+        log.info("[$label] 🔄 רענון הושלם ב-$secs שנ' — ממשיך מהודעה ${store.progress(jobId).lastId}")
+        resumeSince[jobId] = wallClock()
     }
 
     private fun startClock(jobId: String, run: CoJob) = synchronized(clockLock) {
@@ -192,6 +316,7 @@ class JobManager(
     /** [run] ended: when it is still [jobId]'s current run, its clock stops and the job shows as stopped. */
     private fun finishRun(jobId: String, run: CoJob) = synchronized(clockLock) {
         if (!running.remove(jobId, run)) return@synchronized
+        clearRefreshWanted(jobId)
         // A completion handler must not throw; a failed write must not leave the job shown running.
         runCatching { flushRunTime(jobId, goOn = false, run = run) }.onFailure { e ->
             log.error("[$jobId] שמירת זמן הריצה נכשלה: ${e.message}")
@@ -284,11 +409,16 @@ class JobManager(
                 read()
             }
         }
+        // Limits, FloodWaits and hot accounts outlive each runner the loop builds (a restart, a refresh).
+        val memory = RunMemory()
+        // Stuck accounts already logged in this run.
+        val stuckWarned = HashSet<String>()
         try {
             while (isActive) {
                 val current = store.config.value.jobs.firstOrNull { it.id == jobId } ?: break
                 val label = current.name.ifBlank { current.id }
                 try {
+                    beforeRunner(jobId)
                     // Right after process start the account clients may still be spinning up.
                     withTimeoutOrNull(10_000) {
                         accounts.clients.first { m -> current.accountIds.any { it in m } }
@@ -300,14 +430,18 @@ class JobManager(
                     }
                     accounts.awaitIdle(current.accountIds)
                     // Regular accounts first: the first one reads the source (with bots only, a bot reads it).
-                    val clients = current.accountIds.mapNotNull { accounts[it] }.sortedBy { it.account.isBot }
-                    if (clients.isEmpty()) error("אף אחד מהחשבונות של המשימה לא מוגדר עם API ID")
+                    val all = current.accountIds.mapNotNull { accounts[it] }
+                    val usable = skipStuck(label, current.accountIds, stuckWarned).toSet()
+                    val decision = roundDecision(all.map { it.account }, usable, current.viaTakeout)
                     // A rule a restart cannot fix (bots only in "בלי הורדה") stops the job with its reason.
-                    val rule = botRule(clients.map { it.account }, current.viaTakeout)
-                    if (rule != null) {
-                        stopFor(jobId, label, rule)
+                    if (decision.stop != null) {
+                        stopFor(jobId, label, decision.stop)
                         break
                     }
+                    // Nobody left, or only bots in "בלי הורדה" once the stuck accounts are out: tried again (a restart
+                    // of the program may free them), never a stop.
+                    decision.error?.let { error(it) }
+                    val clients = all.filter { it.account.id in usable }.sortedBy { it.account.isBot }
                     log.info("[$label] מתחיל…")
                     val clearStartFrom = {
                         store.updateConfig { c ->
@@ -324,6 +458,8 @@ class JobManager(
                             paused = paused,
                             report = reporter(jobId),
                             clearStartFrom = clearStartFrom,
+                            memory = memory,
+                            refreshWanted = { jobId in refreshWanted },
                         ).run()
                     } else {
                         JobRunner(
@@ -334,10 +470,23 @@ class JobManager(
                             paused = paused,
                             report = reporter(jobId),
                             clearStartFrom = clearStartFrom,
+                            memory = memory,
+                            refreshWanted = { jobId in refreshWanted },
                         ).run()
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: RefreshPoint) {
+                    // The runner left at a safe point: refresh the job's accounts, then the loop builds a new runner.
+                    // A failed refresh does not end the run either: the next runner is built as usual.
+                    try {
+                        refreshAtSafePoint(jobId, label, current.accountIds, memory)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        SentryOnce.exception("periodic-refresh|$jobId|${e::class.java.name}|${e.message}", e) { s -> s.setTag("job", label) }
+                        log.error("[$label] 🔄 רענון נכשל: ${e.message ?: e::class.simpleName} — ממשיך")
+                    }
                 } catch (e: SenderCannotPost) {
                     // A restart cannot give the sender the right to post: the job stops with the reason.
                     stopFor(jobId, label, e.reason)
@@ -371,7 +520,10 @@ class JobManager(
     }
 
     internal fun reporter(jobId: String) = object : JobReporter {
-        override fun phase(text: String) = setStatus(jobId) { it.copy(phase = text) }
+        override fun phase(text: String) {
+            val shown = if (jobId in refreshWanted) text + WANTED_SUFFIX else text
+            setStatus(jobId) { it.copy(phase = shown) }
+        }
         override fun position(lastId: Long) {
             setStatus(jobId) { it.copy(lastId = lastId) }
             // The ordered loops read the latest id only once they caught up: a handled message past it is newer.
@@ -383,7 +535,13 @@ class JobManager(
             }
         }
         // The runner adds it to Progress.copiedTotal with the message's position.
-        override fun copied() = setStatus(jobId) { it.copy(copied = it.copied + 1, copiedTotal = it.copiedTotal + 1) }
+        override fun copied() {
+            setStatus(jobId) { it.copy(copied = it.copied + 1, copiedTotal = it.copiedTotal + 1) }
+            resumeSince.remove(jobId)?.let { since ->
+                val label = store.config.value.jobs.firstOrNull { it.id == jobId }?.let { j -> j.name.ifBlank { j.id } } ?: jobId
+                log.info("[$label] 🔄 חזרה לפעילות — הועתקה הודעה ראשונה אחרי ${(wallClock() - since) / 1000} שנ'")
+            }
+        }
         // A source whose newest messages were deleted reads below the position: the position stays the floor,
         // so latest and position do not swap the value (and write the progress) on every round.
         override fun latest(id: Long) = saveLatest(jobId, maxOf(id, _statuses.value[jobId]?.lastId ?: 0))
@@ -435,6 +593,7 @@ class JobManager(
         val stoppedRuns = live.filterValues { it == jobId }.keys.toList()
         val hadRun = running[jobId] != null || stoppedRuns.isNotEmpty()
         store.updateConfig { it.copy(autoResume = it.autoResume - jobId) }
+        clearRefreshWanted(jobId)
         running[jobId]?.let { run ->
             // The time up to now is the run's; a new run may start before this one's finally runs.
             flushRunTime(jobId, goOn = false, run = run)
@@ -528,6 +687,7 @@ class JobManager(
         // Its clock must not write the progress back after it is cleared.
         synchronized(clockLock) { runSegments.remove(jobId) }
         stop(jobId)
+        clearRefreshWanted(jobId)
         store.updateConfig { it.copy(stopReasons = it.stopReasons - jobId) }
         synchronized(clockLock) {
             store.clearProgress(jobId)
@@ -626,6 +786,32 @@ class JobManager(
 
 /** The most of one clock segment that counts as run time, in run ticks: anything longer is the PC asleep. */
 private const val MAX_TICKS_PER_SEGMENT = 2
+
+/** What a run's round does with its accounts: stop for a rule ([stop]), fail and restart ([error]), or go on (both null). */
+internal data class RoundDecision(val stop: String? = null, val error: String? = null)
+
+/**
+ * The rule that stops a job is judged on all its configured accounts ([all]); the stuck ones (not in [usable]) are
+ * left out only after it, so a stuck account never stops a job: with nobody (or only bots in "בלי הורדה") left, the
+ * round fails and restarts.
+ */
+internal fun roundDecision(all: List<org.tgbackup.app.data.Account>, usable: Set<String>, viaTakeout: Boolean): RoundDecision {
+    if (all.isEmpty()) return RoundDecision(error = "אף אחד מהחשבונות של המשימה לא מוגדר עם API ID")
+    botRule(all, viaTakeout)?.let { return RoundDecision(stop = it) }
+    val left = all.filter { it.id in usable }
+    if (left.isEmpty()) return RoundDecision(error = "כל החשבונות של המשימה תקועים מאז רענון")
+    if (botRule(left, viaTakeout) != null) return RoundDecision(error = "החשבון הרגיל של המשימה תקוע מאז רענון — $MSG_BOTS_ONLY_TAKEOUT")
+    return RoundDecision()
+}
+
+/** The reason of a running job's refresh, in the log and in AccountManager.runRefresh. */
+private const val PERIODIC_REASON = "12 שעות עבודה"
+
+/** Added to the card's phase while a refresh waits for the job's safe point. */
+private const val WANTED_SUFFIX = " · 🔄 רענון ממתין לנקודה בטוחה"
+
+/** A flag that found no safe point in this long is dropped; the back-off then applies. */
+private const val WANTED_GIVE_UP_MS = 7_200_000L
 
 /** How many times a run tries to read its source's latest id at its start (every latestRetry). */
 private const val START_LATEST_TRIES = 6

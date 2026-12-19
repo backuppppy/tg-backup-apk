@@ -190,4 +190,16 @@ class SenderRotationTest {
         kotlin.test.assertFalse(org.tgbackup.app.tg.isBadBotToken("500: Request aborted"))
         kotlin.test.assertFalse(org.tgbackup.app.tg.isBadBotToken("429: Too Many Requests: retry after 10"))
     }
+
+    @Test
+    fun restoreKeepsBusyAndHot() {
+        val r = rotation(1)
+        r.restore(0, t + 5000, t + 60_000)
+        assertTrue(r.pick() is SenderRotation.Pick.Wait)
+        assertTrue(r.isHot(0))
+        assertEquals(t + 5000 to t + 60_000, r.stateOf(0))
+        // A restore never shortens what the rotation already has.
+        r.restore(0, t + 1000, t + 2000)
+        assertEquals(t + 5000 to t + 60_000, r.stateOf(0))
+    }
 }

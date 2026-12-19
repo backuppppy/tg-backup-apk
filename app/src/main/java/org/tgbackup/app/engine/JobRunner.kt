@@ -100,6 +100,10 @@ class JobRunner(
     private val log: LogBus,
     private val paused: StateFlow<Boolean>,
     private val report: JobReporter,
+    /** Limits, FloodWaits, hot and stuck accounts and the bot's last probe, kept across this job's runners (before [clearStartFrom]: callers pass that one as a trailing lambda). */
+    private val memory: RunMemory = RunMemory(),
+    /** Whether a refresh of the job's TDLib instances waits for a safe point (see [safePoint]). */
+    private val refreshWanted: () -> Boolean = { false },
     private val clearStartFrom: () -> Unit,
 ) {
     /**
@@ -123,9 +127,16 @@ class JobRunner(
     /** Prefetched files nobody sends: each is awaited (TDLib finishes it anyway) and its file deleted. */
     private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** When a safe point's wait for [cleanup] last timed out (System.currentTimeMillis); 0 = not lately. */
+    @Volatile private var cleanupWaitFailedAt = 0L
+
     private companion object {
         /** Fast mode: a FloodWait longer than this hands the rest of the account's slice to a free account. */
         const val FAST_HAND_OFF_SEC = 60
+        /** A safe point waits this long for the discarded prefetches; after that it is not safe yet. */
+        const val CLEANUP_WAIT_MS = 120_000L
+        /** After a cleanup wait timed out, the safe points this long after it only look, without waiting. */
+        const val CLEANUP_RETRY_GAP_MS = 600_000L
 
         /** Ordered mode reads this many ids at a time. */
         const val ORDERED_WINDOW = 50
@@ -156,7 +167,7 @@ class JobRunner(
         /** A caption may have this many characters without Premium. */
         const val CAPTION_LIMIT = 1024
     }
-    private val limiters = accounts.associate { it.account.id to RateLimiter(senderLimit(job.perMinuteLimit, it.account.isBot)) }
+    private val limiters = accounts.associate { it.account.id to memory.limiter(it.account.id, senderLimit(job.perMinuteLimit, it.account.isBot)) }
 
     private class Pair2(val source: Chat, val target: Chat)
 
@@ -184,6 +195,11 @@ class JobRunner(
         if (stay.isEmpty()) throw NoSenderSeesSource()
         accounts = stay.map { accounts[it] }
         val chats = stay.map { found[it]!! }
+        // What the job's earlier runners knew of these accounts (by id: the indices are this list's).
+        val ids = accounts.map { it.account.id }
+        memory.loadRotation(fastHot, ids)
+        val loadedAt = System.currentTimeMillis()
+        ids.forEachIndexed { i, id -> memory.stuckUntil[id]?.takeIf { it > loadedAt }?.let { stuckUntil[i] = it } }
         // No openChat: TDLib never unloads the messages of an opened chat, and a job that ran for days kept every message
         // it read in memory (17/12/2026: 44.5 GB, then the program died). Reading and sending need no opened chat; a
         // message TDLib unloaded comes back from its message database.
@@ -223,6 +239,11 @@ class JobRunner(
             if (fast) runFast(chats) else runOrdered(chats)
         } finally {
             watch.cancel()
+            memory.saveRotation(fastHot, ids)
+            val savedAt = System.currentTimeMillis()
+            stuckUntil.forEach { (i, until) ->
+                if (until > savedAt) memory.stuckUntil.merge(ids[i], until, ::maxOf)
+            }
         }
     }
 
@@ -301,6 +322,29 @@ class JobRunner(
         return Result.success(chat)
     }
 
+    /**
+     * A safe point: with a refresh wanted, waits up to [CLEANUP_WAIT_MS] for the discarded prefetches, then leaves the run
+     * ([RefreshPoint]) when no account has a send in flight. Otherwise the run goes on and tries again at the next one.
+     */
+    private suspend fun safePoint() {
+        if (!refreshWanted()) return
+        val children = cleanup.coroutineContext[kotlinx.coroutines.Job]!!.children
+        // A wait that timed out lately is not repeated at each safe point: only a look without waiting.
+        val failedAt = cleanupWaitFailedAt
+        val idle = if (failedAt != 0L && System.currentTimeMillis() - failedAt < CLEANUP_RETRY_GAP_MS) {
+            children.none { it.isActive }
+        } else {
+            (withTimeoutOrNull(CLEANUP_WAIT_MS) {
+                children.toList().forEach { it.join() }
+                true
+            } ?: false).also { cleanupWaitFailedAt = if (it) 0L else System.currentTimeMillis() }
+        }
+        if (exitForRefresh(true, accounts.all { it.isQuiet() }, idle)) {
+            log.info("[$tag] 🔄 נקודה בטוחה — עוצר זמנית התחלת פעולות חדשות")
+            throw RefreshPoint()
+        }
+    }
+
     private suspend fun awaitNotPaused() {
         if (paused.value) {
             report.phase("מושהה")
@@ -319,91 +363,99 @@ class JobRunner(
         } else {
             null
         }
-        val src = chats[0].source.id
-        val dst = chats[0].target.id
-        var last = store.progress(job.id).lastId
-        // The saved newest id existed when it was read: the run reads up to it at once and looks for a newer one only
-        // once there (a bot's probe before the first copy took about 2.5 minutes).
-        var latest = maxOf(last, store.progress(job.id).latestId)
-        report.position(last)
+        val senderIds = accounts.map { it.account.id }
+        rotation?.let { memory.loadRotation(it, senderIds) }
+        try {
+            val src = chats[0].source.id
+            val dst = chats[0].target.id
+            var last = store.progress(job.id).lastId
+            // The saved newest id existed when it was read: the run reads up to it at once and looks for a newer one only
+            // once there (a bot's probe before the first copy took about 2.5 minutes).
+            var latest = maxOf(last, store.progress(job.id).latestId)
+            report.position(last)
 
-        while (true) {
-            ensureActive()
-            awaitNotPaused()
-            if (last >= latest) {
-                latest = maxOf(latest, newerLatest(sender, src, last)?.also { report.latest(it) } ?: latest)
-                if (last >= latest) {
-                    report.phase("מעודכן — ממתין להודעות חדשות")
-                    delay(60_000)
-                    continue
-                }
-            }
-            // The next ids, read by id in one request (never by browsing history: that floods Telegram).
-            val ids = idWindow(last, latest, ORDERED_WINDOW)
-            report.phase("קורא הודעות ${ids.first}–${ids.last}")
-            val batch = readIds(sender, src, ids) ?: continue
-            if (batch.isEmpty()) {
-                // A run of deleted message ids: the position jumps to just before the next existing message (one
-                // search, instead of reading window after window). A failed search passes this window only.
-                last = ids.last
-                val next = if (ids.last < latest) findNext(sender, src, ids.last, latest) { last = it } else ScanResult.Failed
-                val jump = afterEmptyWindow(ids.last, latest, next, jumpMargin(sender))
-                logJump(ids.first, ids.last, jump, latest, next)
-                // A failed search keeps the windows it passed (saved as it went).
-                last = maxOf(last, jump)
-                store.saveProgress(job.id) { it.copy(lastId = last) }
-                report.position(last)
-                continue
-            }
-
-            val wanted = batch.filter { filter.accepts(it.content) && !isArabicSkipped(it) }
-            // With turns, every other account reads the same ids once (one request each), so a send by it needs no
-            // request of its own per message.
-            val copies: Map<Int, Map<Long, Message>> = if (rotation == null) {
-                emptyMap()
-            } else {
-                (1 until accounts.size).filter { accounts[it].isReady }.map { i ->
-                    async {
-                        i to (withTimeoutOrNull(READ_STUCK_MS) { accounts[i].messagesByIds(src, ids) }?.getOrNull()
-                            ?.associateBy { it.id }.orEmpty())
-                    }
-                }.awaitAll().toMap()
-            }
-            val prefetch = HashMap<Long, Deferred<Result<Copier.Downloaded>>>()
-            val window = if (protection.isProtected) maxOf(2, accounts.size * 2) else 0
-
-            for (msg in batch) {
+            while (true) {
                 ensureActive()
                 awaitNotPaused()
-                var sent = 0
-                val idx = wanted.indexOf(msg)
-                if (idx >= 0) {
-                    if (window > 0) startPrefetch(this, wanted, idx, window, prefetch)
-                    report.phase("מעתיק הודעה ${msg.id.serverId()}")
-                    val prefetched = prefetch.remove(msg.id)
-                    val ok = if (rotation == null) {
-                        deliver(sender, dst, msg, prefetched) == Delivery.Sent
-                    } else {
-                        deliverInTurns(rotation, chats, msg, prefetched, copies)
+                // Safe: the last batch's reads were awaited, its prefetches discarded and its position saved.
+                safePoint()
+                if (last >= latest) {
+                    latest = maxOf(latest, newerLatest(sender, src, last)?.also { report.latest(it) } ?: latest)
+                    if (last >= latest) {
+                        report.phase("מעודכן — ממתין להודעות חדשות")
+                        delay(60_000)
+                        continue
                     }
-                    if (ok) sent = 1
-                } else {
-                    log.info(
-                        "[$tag] דילוג על ${msg.id.serverId()} " +
-                            if (filter.accepts(msg.content)) "(ערבית)" else "(לא תואם לסינון)",
-                    )
                 }
-                last = msg.id.serverId()
-                store.saveProgress(job.id) { it.copy(lastId = last, copiedTotal = it.copiedTotal + sent) }
-                report.position(last)
+                // The next ids, read by id in one request (never by browsing history: that floods Telegram).
+                val ids = idWindow(last, latest, ORDERED_WINDOW)
+                report.phase("קורא הודעות ${ids.first}–${ids.last}")
+                val batch = readIds(sender, src, ids) ?: continue
+                if (batch.isEmpty()) {
+                    // A run of deleted message ids: the position jumps to just before the next existing message (one
+                    // search, instead of reading window after window). A failed search passes this window only.
+                    last = ids.last
+                    val next = if (ids.last < latest) findNext(sender, src, ids.last, latest) { last = it } else ScanResult.Failed
+                    val jump = afterEmptyWindow(ids.last, latest, next, jumpMargin(sender))
+                    logJump(ids.first, ids.last, jump, latest, next)
+                    // A failed search keeps the windows it passed (saved as it went).
+                    last = maxOf(last, jump)
+                    store.saveProgress(job.id) { it.copy(lastId = last) }
+                    report.position(last)
+                    continue
+                }
+
+                val wanted = batch.filter { filter.accepts(it.content) && !isArabicSkipped(it) }
+                // With turns, every other account reads the same ids once (one request each), so a send by it needs no
+                // request of its own per message.
+                val copies: Map<Int, Map<Long, Message>> = if (rotation == null) {
+                    emptyMap()
+                } else {
+                    (1 until accounts.size).filter { accounts[it].isReady }.map { i ->
+                        async {
+                            i to (withTimeoutOrNull(READ_STUCK_MS) { accounts[i].messagesByIds(src, ids) }?.getOrNull()
+                                ?.associateBy { it.id }.orEmpty())
+                        }
+                    }.awaitAll().toMap()
+                }
+                val prefetch = HashMap<Long, Deferred<Result<Copier.Downloaded>>>()
+                val window = if (protection.isProtected) maxOf(2, accounts.size * 2) else 0
+
+                for (msg in batch) {
+                    ensureActive()
+                    awaitNotPaused()
+                    var sent = 0
+                    val idx = wanted.indexOf(msg)
+                    if (idx >= 0) {
+                        if (window > 0) startPrefetch(this, wanted, idx, window, prefetch)
+                        report.phase("מעתיק הודעה ${msg.id.serverId()}")
+                        val prefetched = prefetch.remove(msg.id)
+                        val ok = if (rotation == null) {
+                            deliver(sender, dst, msg, prefetched) == Delivery.Sent
+                        } else {
+                            deliverInTurns(rotation, chats, msg, prefetched, copies)
+                        }
+                        if (ok) sent = 1
+                    } else {
+                        log.info(
+                            "[$tag] דילוג על ${msg.id.serverId()} " +
+                                if (filter.accepts(msg.content)) "(ערבית)" else "(לא תואם לסינון)",
+                        )
+                    }
+                    last = msg.id.serverId()
+                    store.saveProgress(job.id) { it.copy(lastId = last, copiedTotal = it.copiedTotal + sent) }
+                    report.position(last)
+                }
+                prefetch.values.forEach { discard(it) }
+                // Deleted ids at the end of the window are passed too.
+                if (last < ids.last) {
+                    last = ids.last
+                    store.saveProgress(job.id) { it.copy(lastId = last) }
+                    report.position(last)
+                }
             }
-            prefetch.values.forEach { discard(it) }
-            // Deleted ids at the end of the window are passed too.
-            if (last < ids.last) {
-                last = ids.last
-                store.saveProgress(job.id) { it.copy(lastId = last) }
-                report.position(last)
-            }
+        } finally {
+            rotation?.let { memory.saveRotation(it, senderIds) }
         }
     }
 
@@ -538,6 +590,8 @@ class JobRunner(
         while (true) {
             ensureActive()
             awaitNotPaused()
+            // Safe: the last wave's workers were all awaited, and each slice's position is saved (workerLast).
+            safePoint()
             var p = store.progress(job.id)
             report.position(p.lastId)
             if (p.waveEnd <= p.lastId) {
@@ -708,17 +762,14 @@ class JobRunner(
     private suspend fun newerLatest(ac: AccountClient, src: Long, last: Long): Long? {
         if (!ac.account.isBot) return ac.latestServerId(src, floor = last)
         val now = System.currentTimeMillis()
-        if (now - lastBotProbeAt < BOT_FULL_PROBE_MS && ac.newestSeenLive(src) <= last) {
+        if (now - memory.lastBotProbeAt < BOT_FULL_PROBE_MS && ac.newestSeenLive(src) <= last) {
             val ahead = withTimeoutOrNull(READ_STUCK_MS) { ac.messagesByIds(src, (last + 1)..(last + 100)) }
                 ?.getOrNull() ?: return null
             if (ahead.isEmpty()) return last
         }
-        lastBotProbeAt = now
+        memory.lastBotProbeAt = now
         return ac.latestServerId(src, floor = last)
     }
-
-    /** When a caught-up bot last probed for the newest id in full (see [newerLatest]); 0 = not yet in this run. */
-    private var lastBotProbeAt = 0L
 
     /**
      * The log line of a jump over missing ids from [first] to [jump]: nothing when the search found no jump past

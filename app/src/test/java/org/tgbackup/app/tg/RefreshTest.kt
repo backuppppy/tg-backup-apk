@@ -16,6 +16,28 @@ class RefreshTest {
         AccountUsage(created).also { it.addWork(work); it.addHandled(handled) }
 
     @Test
+    fun periodicDueNeedsBothWorkAndMessages() {
+        val now = 100_000_000L
+        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = 43_200_000L, handled = 999)), now, 0L))
+        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = 43_199_999L, handled = 5000)), now, 0L))
+        assertTrue(RefreshPolicy.periodicDue(listOf(usage(work = 43_200_000L, handled = 1000)), now, 0L))
+    }
+
+    @Test
+    fun periodicDueWaitsBackoff() {
+        val now = 100_000_000L
+        val u = listOf(usage(work = 43_200_000L, handled = 1000))
+        assertFalse(RefreshPolicy.periodicDue(u, now, now - 1_799_999L))
+        assertTrue(RefreshPolicy.periodicDue(u, now, now - 1_800_000L))
+    }
+
+    @Test
+    fun notFreshAfterTenMinutes() {
+        assertFalse(RefreshPolicy.notFresh(usage(created = 0L), 599_999L))
+        assertTrue(RefreshPolicy.notFresh(usage(created = 0L), 600_000L))
+    }
+
+    @Test
     fun freshAccountIsNotRefreshed() {
         assertFalse(RefreshPolicy.wantsAfterStop(usage(work = 36_000_000L), 599_999L))
     }

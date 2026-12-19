@@ -1,5 +1,6 @@
 package org.tgbackup.app.tg
 
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.tgbackup.app.engine.LogBus
@@ -21,6 +22,28 @@ class AccountManagerRefreshTest {
         withTimeout(5_000) { m.runRefresh(listOf("zz"), "בדיקה") }
         assertFalse(m.gate.inProgress("zz"))
         assertFalse(m.gate.isStuck("zz"))
+    }
+
+    @Test
+    fun runRefreshReturnsResultPerId() = runBlocking {
+        val m = manager()
+        assertEquals(listOf("zz"), m.beginRefresh(listOf("zz")))
+        val r = withTimeout(5_000) { m.runRefresh(listOf("zz"), "x") }
+        assertEquals(mapOf("zz" to RefreshResult.Skipped), r)
+    }
+
+    @Test
+    fun throwingOnStepDoesNotBreakRefresh() = runBlocking {
+        val m = manager()
+        assertEquals(listOf("zz"), m.beginRefresh(listOf("zz")))
+        val r = withTimeout(5_000) { m.runRefresh(listOf("zz"), "x", onStep = { error("boom") }) }
+        assertEquals(mapOf("zz" to RefreshResult.Skipped), r)
+        assertFalse(m.gate.inProgress("zz"))
+        // onStep is not reached for an unknown account, so safeStep is checked directly.
+        var after = false
+        m.safeStep { error("boom") }
+        m.safeStep { after = true }
+        assertTrue(after)
     }
 
     @Test
@@ -72,5 +95,22 @@ class AccountManagerRefreshTest {
         m.purge("a")
         assertTrue(dir.exists())
         assertTrue(file.exists())
+    }
+
+    @Test
+    fun aCancelledCallerStopsAfterTheAccountInHand() = runBlocking {
+        val m = manager()
+        assertEquals(listOf("a", "b", "c"), m.beginRefresh(listOf("a", "b", "c")))
+        val asked = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var caller: kotlinx.coroutines.Job? = null
+        caller = launch {
+            m.runRefresh(listOf("a", "b", "c"), "x", isBusy = { asked.add(it); caller?.cancel(); true })
+        }
+        withTimeout(5_000) { caller.join() }
+        assertEquals(listOf("a"), asked.toList())
+        for (id in listOf("a", "b", "c")) {
+            assertFalse(m.gate.inProgress(id), id)
+            assertFalse(m.gate.isStuck(id), id)
+        }
     }
 }
