@@ -27,7 +27,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     private val _clients = MutableStateFlow<Map<String, AccountClient>>(emptyMap())
     val clients: StateFlow<Map<String, AccountClient>> = _clients.asStateFlow()
-    private val mutex = Mutex()
+    /** Internal for tests only (a test holds it to stand for another account's refresh). */
+    internal val mutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** Open and stuck refreshes per account id (in memory only: a restart forgets a stuck account). */
@@ -120,7 +121,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
      * Refreshes each of [ids] (already opened by [beginRefresh]) one by one, and always finishes its gate entry,
      * also on an error or a cancellation (an id not reached is finished as [RefreshResult.Skipped]). An id for which
      * [isBusy] is true when its turn comes (a job started using it meanwhile) is skipped, so a user start never waits
-     * for the rest of the queue. [onStep] is called under this manager's mutex: keep it short and non-blocking, and
+     * for the rest of the queue. A caller cancelled while it waits for the mutex returns at once: that id and the
+     * rest finish [RefreshResult.Skipped]. [onStep] is called under this manager's mutex: keep it short and non-blocking, and
      * never call back into this [AccountManager] from it. An exception from it is logged and ignored.
      */
     suspend fun runRefresh(
@@ -137,9 +139,22 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             for (id in ids.distinct()) {
                 // A cancelled caller (a stop) ends after the account in hand: the rest finish Skipped below.
                 if (!currentCoroutineContext().isActive) break
-                remaining.remove(id) // from here on [refreshOne] finishes it
                 val k = ids.indexOf(id) + 1
-                val result = withContext(NonCancellable) { refreshOne(id, reason, isBusy, wants, onStep, k, ids.size) }
+                // The wait for the mutex (one for all accounts: another job's refresh may hold it for minutes) can be
+                // cancelled: a stop never waits for the queue. Only once it is held does the refresh become uncancellable.
+                try {
+                    mutex.lock()
+                } catch (e: CancellationException) {
+                    break // this id and the rest are still in [remaining]: finished Skipped below
+                }
+                val result = try {
+                    withContext(NonCancellable) {
+                        remaining.remove(id) // from here on [refreshOne] finishes it
+                        refreshOne(id, reason, isBusy, wants, onStep, k, ids.size)
+                    }
+                } finally {
+                    mutex.unlock()
+                }
                 results[id] = result
                 if (result == RefreshResult.Done) anyDone = true
             }
@@ -177,13 +192,12 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     ): RefreshResult {
         var result = RefreshResult.Failed
         try {
-            result = mutex.withLock {
-                if (isBusy(id)) {
-                    log.info("[${_clients.value[id]?.tag ?: id}] 🔄 דילוג על רענון — משימה התחילה להשתמש בחשבון")
-                    RefreshResult.Skipped
-                } else {
-                    refreshLocked(id, reason, wants, onStep, k, n)
-                }
+            // The caller holds [mutex].
+            result = if (isBusy(id)) {
+                log.info("[${_clients.value[id]?.tag ?: id}] 🔄 דילוג על רענון — משימה התחילה להשתמש בחשבון")
+                RefreshResult.Skipped
+            } else {
+                refreshLocked(id, reason, wants, onStep, k, n)
             }
         } catch (e: CancellationException) {
             throw e

@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.tgbackup.app.data.Job
-import org.tgbackup.app.data.JobMode
 import org.tgbackup.app.data.MediaType
 import org.tgbackup.app.data.Progress
 import org.tgbackup.app.data.Store
@@ -155,7 +154,7 @@ class TakeoutJobRunner(
                 }
             }
 
-            val fast = job.mode == JobMode.FAST && regular.size > 1
+            val fast = useFast(job.mode, regular.size, store.progress(job.id))
             val senders = if (bots.isEmpty()) "${regular.size} חשבונות" else "${regular.size} חשבונות + ${bots.size} בוטים"
             log.info(
                 "[$tag] פעיל בלי הורדה (סשן ייצוא): ${workers[0].src.title} → ${workers[0].dst.title} | " +

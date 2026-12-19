@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.tgbackup.app.data.Job
-import org.tgbackup.app.data.JobMode
 import org.tgbackup.app.data.Progress
 import org.tgbackup.app.data.Store
 import org.tgbackup.app.tg.AccountClient
@@ -230,7 +229,7 @@ class JobRunner(
             log.info("[$tag] מתחיל מהודעה ${job.startFromId}")
         }
 
-        val fast = job.mode == JobMode.FAST && accounts.size > 1
+        val fast = useFast(job.mode, accounts.size, store.progress(job.id))
         log.info(
             "[$tag] פעיל: ${source.title} → ${chats[0].target.title} | ${job.contentLabel()} | " +
                 "${accounts.size} חשבונות | ${if (fast) "מהיר" else "מסודר"}",
@@ -339,7 +338,8 @@ class JobRunner(
                 true
             } ?: false).also { cleanupWaitFailedAt = if (it) 0L else System.currentTimeMillis() }
         }
-        if (exitForRefresh(true, accounts.all { it.isQuiet() }, idle)) {
+        // Asked again after the wait: the flag may have been dropped (given up), or the job paused, meanwhile.
+        if (exitForRefresh(refreshWanted() && !paused.value, accounts.all { it.isQuiet() }, idle)) {
             log.info("[$tag] 🔄 נקודה בטוחה — עוצר זמנית התחלת פעולות חדשות")
             throw RefreshPoint()
         }

@@ -113,4 +113,32 @@ class AccountManagerRefreshTest {
             assertFalse(m.gate.isStuck(id), id)
         }
     }
+
+    @Test
+    fun aCallerCancelledWhileWaitingForTheMutexReturnsAtOnce() = runBlocking {
+        val m = manager()
+        // Another refresh holds the mutex (one for all accounts).
+        m.mutex.lock()
+        try {
+            assertEquals(listOf("a", "b"), m.beginRefresh(listOf("a", "b")))
+            val asked = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val got = kotlinx.coroutines.CompletableDeferred<Map<String, RefreshResult>>()
+            val caller = launch(kotlinx.coroutines.Dispatchers.Default) {
+                got.complete(m.runRefresh(listOf("a", "b"), "x", isBusy = { asked.add(it); false }))
+            }
+            kotlinx.coroutines.delay(200) // the caller waits for the mutex
+            assertTrue(m.gate.inProgress("a"))
+            caller.cancel()
+            withTimeout(2_000) { caller.join() }
+            assertEquals(mapOf("a" to RefreshResult.Skipped, "b" to RefreshResult.Skipped), got.await())
+            assertTrue(asked.isEmpty(), "no account was refreshed after the stop")
+            for (id in listOf("a", "b")) {
+                assertFalse(m.gate.inProgress(id), id)
+                assertFalse(m.gate.isStuck(id), id)
+            }
+        } finally {
+            m.mutex.unlock()
+        }
+        assertFalse(m.mutex.isLocked, "the cancelled caller never took the mutex")
+    }
 }
