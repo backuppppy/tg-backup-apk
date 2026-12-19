@@ -76,6 +76,10 @@ class CannotPostTest {
     fun chatNotFoundIsAChatTdlibDoesNotKnow() {
         assertTrue(isChatNotKnown(400, "Chat not found"))
         assertTrue(isChatNotKnown(400, "chat NOT found"))
+        // getChat of a cached chat after a db reset: dropped from the cache and found again; a network error is not.
+        assertTrue(isChatNotKnown(400, "Chat not found"))
+        assertFalse(isChatNotKnown(500, "Request aborted"))
+        assertFalse(isChatNotKnown(-1, "timeout"))
         assertFalse(isChatNotKnown(403, "Chat not found"))
         assertFalse(isChatNotKnown(400, "CHAT_WRITE_FORBIDDEN"))
         assertFalse(isNoWriteRight("Chat not found"), "not a missing right: the run restarts instead of stopping")

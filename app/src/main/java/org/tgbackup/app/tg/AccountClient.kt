@@ -50,6 +50,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.tgbackup.app.BuildConfig
 import org.tgbackup.app.data.Account
 import org.tgbackup.app.engine.LogBus
+import org.tgbackup.app.engine.isChatNotKnown
 import org.tgbackup.app.engine.ScanResult
 import org.tgbackup.app.engine.pickNextAfter
 import org.tgbackup.app.engine.Probe
@@ -335,9 +336,16 @@ class AccountClient(
         val input = raw.trim()
         // The cache keeps how [raw] maps to a chat; the chat itself is read again, so its flags (protection) are current.
         chatCache[input]?.let { cached ->
-            val fresh = client.getChat(cached.id).getOrNull() ?: cached
-            chatCache[input] = fresh
-            return Result.success(fresh)
+            when (val r = client.getChat(cached.id)) {
+                is TdlResult.Success -> {
+                    chatCache[input] = r.result
+                    return Result.success(r.result)
+                }
+                // TDLib no longer knows it (its message db was reset): found again below, as if it was never cached.
+                // Any other failure (network, timeout) keeps the cached chat.
+                is TdlResult.Failure ->
+                    if (isChatNotKnown(r.code, r.message)) chatCache.remove(input) else return Result.success(cached)
+            }
         }
         val chat = findChat(input)
         if (chat != null) chatCache[input] = chat
