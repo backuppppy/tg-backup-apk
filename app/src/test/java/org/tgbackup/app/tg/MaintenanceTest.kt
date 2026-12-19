@@ -25,13 +25,13 @@ class MaintenanceTest {
 
     @Test
     fun noResetForBotOrSmallDb() {
-        assertFalse(DbReset.shouldReset(true, DbReset.THRESHOLD_BYTES * 2, 0, 1_000_000_000_000))
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES - 1, 0, 1_000_000_000_000))
+        assertFalse(DbReset.shouldReset(true, DbReset.THRESHOLD_BYTES * 2, 0, 1_000_000_000_000, 0))
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES - 1, 0, 1_000_000_000_000, 0))
     }
 
     @Test
     fun resetAtThreshold() {
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, 1_000_000_000_000))
+        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, 1_000_000_000_000, 0))
     }
 
     @Test
@@ -41,8 +41,26 @@ class MaintenanceTest {
         DbReset.writeLast(root, 5_000_000L)
         assertEquals(5_000_000L, DbReset.readLast(root))
         val last = DbReset.readLast(root)
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS - 1))
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS))
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS - 1, 0))
+        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS, 0))
+    }
+
+    @Test
+    fun aRolledBackAccountIsNotResetForSevenDays() {
+        assertEquals(604_800_000L, DbReset.ROLLED_BACK_GAP_MS)
+        val a = account()
+        assertEquals(0L, DbReset.readRolledBack(a))
+        val t = 1_000_000_000_000L
+        DbReset.writeRolledBack(a, t)
+        assertTrue(File(a, "db-reset-rolled-back.txt").isFile)
+        val back = DbReset.readRolledBack(a)
+        assertEquals(t, back)
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS - 1, back))
+        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS, back))
+        // The 8-hour gap still applies on its own.
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, t + DbReset.ROLLED_BACK_GAP_MS, t + DbReset.ROLLED_BACK_GAP_MS, back))
+        File(a, "db-reset-rolled-back.txt").writeText("junk")
+        assertEquals(0L, DbReset.readRolledBack(a))
     }
 
     @Test
@@ -79,8 +97,10 @@ class MaintenanceTest {
     fun failedRenameRestoresEverything() {
         val a = account()
         var n = 0
-        val r = DbReset.backup(a, 9L) { x, y -> if (++n == 2) false else x.renameTo(y) }
+        val r = DbReset.backup(a, 9L, rename = { x, y -> if (x.name == "db.sqlite-wal" && x.parentFile.name == "db") { n++; false } else x.renameTo(y) }, pause = {})
         assertNull(r)
+        assertEquals(2, n, "the failed rename was tried twice")
+        assertFalse(File(a, "db-reset-9").exists())
         val db = File(a, "db")
         assertEquals("main", File(db, "db.sqlite").readText())
         assertEquals("wal", File(db, "db.sqlite-wal").readText())
@@ -135,5 +155,134 @@ class MaintenanceTest {
         File(root, "tdlib").mkdirs()
         File(root, "tdlib/db-reset-last.txt").writeText("not a number\u0000")
         assertEquals(0L, DbReset.readLast(root))
+    }
+
+    private val sqlite = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")
+
+    @Test
+    fun aRenameIsTriedASecondTime() {
+        val a = account()
+        val failedOnce = HashSet<String>()
+        var paused = 0
+        val b = assertNotNull(
+            DbReset.backup(a, 3L, rename = { x, y -> if (failedOnce.add(x.name)) false else x.renameTo(y) }, pause = { paused++ }),
+        )
+        assertEquals(3, paused)
+        for (n in sqlite) assertTrue(File(b, n).exists(), n)
+    }
+
+    @Test
+    fun backupWhoseRollBackFailsCompletesTheReset() {
+        val a = account()
+        val notes = mutableListOf<String>()
+        // The -wal never leaves db/, and db.sqlite never comes back from the backup.
+        val b = assertNotNull(
+            DbReset.backup(
+                a, 5L,
+                rename = { x, y ->
+                    when {
+                        x.name == "db.sqlite-wal" && x.parentFile.name == "db" -> false
+                        x.name == "db.sqlite" && x.parentFile.name.startsWith("db-reset-") -> false
+                        else -> x.renameTo(y)
+                    }
+                },
+                pause = {},
+                note = { notes += it },
+            ),
+        )
+        val db = File(a, "db")
+        for (n in sqlite) assertFalse(File(db, n).exists(), "$n must not stay in db/")
+        assertEquals("main", File(b, "db.sqlite").readText())
+        assertEquals("shm", File(b, "db.sqlite-shm").readText())
+        assertTrue(File(db, "td.binlog").exists())
+        val note = notes.single()
+        assertTrue("האיפוס הושלם" in note, note)
+        assertTrue("המסד ב-db ריק" in note, note)
+        assertFalse("הוחזר" in note, note)
+    }
+
+    @Test
+    fun backupWhoseRollBackAndDeleteFailSaysWhatIsLeft() {
+        val a = account()
+        val notes = mutableListOf<String>()
+        val b = DbReset.backup(
+            a, 6L,
+            rename = { x, y ->
+                when {
+                    x.name == "db.sqlite-wal" -> false
+                    x.name == "db.sqlite" && x.parentFile.name.startsWith("db-reset-") -> false
+                    else -> x.renameTo(y)
+                }
+            },
+            delete = { false },
+            pause = {},
+            note = { notes += it },
+        )
+        assertNotNull(b)
+        assertTrue("ב-db נשארו db.sqlite-wal" in notes.single(), notes.single())
+    }
+
+    @Test
+    fun restoreStopsAtAFailedDeleteAndEmptiesTheDb() {
+        val a = account()
+        val b = assertNotNull(DbReset.backup(a, 7L))
+        val db = File(a, "db")
+        for (n in sqlite) File(db, n).writeText("fresh")
+        var renames = 0
+        var walDeletes = 0
+        val notes = mutableListOf<String>()
+        val ok = DbReset.restore(
+            a, b,
+            rename = { x, y -> renames++; x.renameTo(y) },
+            delete = { f -> if (f.name == "db.sqlite-wal" && walDeletes++ == 0) false else f.delete() },
+            pause = {},
+            note = { notes += it },
+        )
+        assertFalse(ok)
+        assertEquals(0, renames, "nothing is moved after the failed delete")
+        for (n in sqlite) assertFalse(File(db, n).exists(), n)
+        assertTrue(b.isDirectory, "the backup folder stays")
+        assertEquals("main", File(b, "db.sqlite").readText())
+        assertTrue("המסד נמחק" in notes.single(), notes.single())
+        assertTrue(File(db, "td.binlog").exists())
+    }
+
+    @Test
+    fun restoreWithAFailedRenameLeavesNoWalWithoutItsDb() {
+        val a = account()
+        val b = assertNotNull(DbReset.backup(a, 8L))
+        val db = File(a, "db")
+        File(db, "db.sqlite").writeText("fresh")
+        var tries = 0
+        val ok = DbReset.restore(
+            a, b,
+            rename = { x, y -> if (x.name == "db.sqlite-wal") { tries++; false } else x.renameTo(y) },
+            pause = {},
+        )
+        assertFalse(ok)
+        assertEquals(2, tries)
+        for (n in sqlite) assertFalse(File(db, n).exists(), n)
+        assertTrue(File(b, "db.sqlite-wal").exists())
+    }
+
+    @Test
+    fun restoreOfABackupWithoutTheMainFileEmptiesTheDb() {
+        val a = account()
+        val b = File(a, "db-reset-1").apply { mkdirs() }
+        File(b, "db.sqlite-wal").writeText("orphan")
+        val db = File(a, "db")
+        assertFalse(DbReset.restore(a, b, pause = {}))
+        for (n in sqlite) assertFalse(File(db, n).exists(), n)
+        assertTrue(File(b, "db.sqlite-wal").exists())
+    }
+
+    @Test
+    fun restoreRetriesARenameOnce() {
+        val a = account()
+        val b = assertNotNull(DbReset.backup(a, 9L))
+        val failedOnce = HashSet<String>()
+        assertTrue(DbReset.restore(a, b, rename = { x, y -> if (failedOnce.add(x.name)) false else x.renameTo(y) }, pause = {}))
+        assertEquals("main", File(a, "db/db.sqlite").readText())
+        assertFalse(b.exists())
     }
 }

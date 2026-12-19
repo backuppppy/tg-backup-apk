@@ -58,3 +58,12 @@ fun isInviteLink(raw: String): Boolean = INVITE_LINK.containsMatchIn(raw)
  */
 fun inviteLinkHint(source: String, target: String): String =
     if (isInviteLink(source) || isInviteLink(target)) " — בוט צריך מספר ערוץ או @username, לא קישור הזמנה" else ""
+
+/**
+ * Whether a send was refused because TDLib does not know the target chat (400 "Chat not found"), e.g. right after its
+ * message database was reset. Not a failure of the message: the run restarts and finds the chat again.
+ */
+fun isChatNotKnown(code: Int, message: String): Boolean = code == 400 && message.contains("Chat not found", ignoreCase = true)
+
+/** A send of [senderName] answered "Chat not found": the run restarts (the error path), the message is neither failed nor skipped. */
+class ChatNotKnown(val senderName: String) : Exception("החשבון $senderName לא מכיר את היעד (Chat not found) — מאתר מחדש")

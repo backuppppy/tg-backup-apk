@@ -376,19 +376,31 @@ class AccountClient(
         for (id in ids) chatById(id)?.let { return it }
         // A bot has no chat lists to load: it knows the chats it is in.
         if (account.isBot) return null
-        // The chat may simply not be loaded into TDLib yet: load the chat lists page by page and stop as soon as it
-        // is there. Loading every page first took minutes for an account with many chats, and made TDLib fetch the
-        // full info of each one (dozens of requests to Telegram, FLOOD_WAITs).
-        for (list in listOf(ChatListMain(), ChatListArchive())) {
-            for (page in 0 until 30) {
-                // Fails with 404 once the whole list is loaded.
-                val more = client.loadChats(list, 100) !is TdlResult.Failure
-                for (id in ids) client.getChat(id).getOrNull()?.let { return it }
-                if (!more) break
-            }
+        var found: Chat? = null
+        loadChatListsUntil(::loadChatListPage) {
+            for (id in ids) client.getChat(id).getOrNull()?.let { found = it; return@loadChatListsUntil true }
+            false
         }
-        return null
+        return found
     }
+
+    /** Loads one more page of the main (0) or archive (1) chat list; false once the whole list is loaded (404). */
+    private suspend fun loadChatListPage(list: Int): Boolean =
+        client.loadChats(if (list == 0) ChatListMain() else ChatListArchive(), 100) !is TdlResult.Failure
+
+    /**
+     * Makes sure TDLib knows each chat of [ids] (after a message-db reset it may not). A bot only asks getChat; a
+     * regular account also loads its chat lists page by page (see [loadChatListsUntil]) until all are known. Returns
+     * the ids still unknown (empty when all are known).
+     */
+    suspend fun ensureKnown(ids: Collection<Long>): Set<Long> =
+        unknownAfterLoading(
+            ids = ids,
+            isBot = account.isBot,
+            knownNow = { id -> if (account.isBot) client.getChat(id) is TdlResult.Success else chatById(id) != null },
+            knownAfterLoad = { id -> client.getChat(id) is TdlResult.Success },
+            loadPage = ::loadChatListPage,
+        )
 
     private suspend fun chatById(id: Long): Chat? {
         client.getChat(id).getOrNull()?.let { return it }
@@ -699,6 +711,49 @@ class AccountClient(
                 ?: Regex("""(\d+)""").find(message)?.value?.toIntOrNull() ?: 30
         }
     }
+}
+
+/**
+ * Loads the main chat list (0), then the archive (1), page by page, at most [pages] pages each, and stops as soon as
+ * [done] is true. [loadPage] answers false once its list is fully loaded. Loading every page first took minutes for an
+ * account with many chats, and made TDLib fetch the full info of each one (dozens of requests, FLOOD_WAITs). Returns
+ * whether [done] became true.
+ */
+internal suspend fun loadChatListsUntil(
+    loadPage: suspend (Int) -> Boolean,
+    pages: Int = 30,
+    done: suspend () -> Boolean,
+): Boolean {
+    for (list in 0..1) {
+        for (page in 0 until pages) {
+            val more = loadPage(list)
+            if (done()) return true
+            if (!more) break
+        }
+    }
+    return false
+}
+
+/**
+ * The ids of [ids] still unknown: each is checked with [knownNow]; for a regular account the chat lists are then
+ * loaded (see [loadChatListsUntil]) and the rest checked with [knownAfterLoad] after each page, until none is left.
+ */
+internal suspend fun unknownAfterLoading(
+    ids: Collection<Long>,
+    isBot: Boolean,
+    knownNow: suspend (Long) -> Boolean,
+    knownAfterLoad: suspend (Long) -> Boolean,
+    loadPage: suspend (Int) -> Boolean,
+): Set<Long> {
+    val missing = LinkedHashSet<Long>()
+    for (id in ids.distinct()) if (!knownNow(id)) missing += id
+    if (missing.isEmpty() || isBot) return missing
+    loadChatListsUntil(loadPage) {
+        val it = missing.iterator()
+        while (it.hasNext()) if (knownAfterLoad(it.next())) it.remove()
+        missing.isEmpty()
+    }
+    return missing
 }
 
 fun Long.serverId(): Long = this shr 20

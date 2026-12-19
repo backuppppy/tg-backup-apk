@@ -967,11 +967,30 @@ class JobRunner(
                     }
                     // Upload from a fresh copy: given TDLib's own cached path, TDLib would reuse the
                     // protected remote file and Telegram rejects it as "can't be forwarded".
-                    val copy = uploadCopy ?: freshCopy(sender, sid, d.path).getOrElse { e ->
-                        log.error("[$who] הכנת קובץ להעלאה נכשלה: ${e.message}")
-                        if (!failHandOff) report.failed()
-                        return Delivery.Failed
-                    }.also { uploadCopy = it }
+                    var copy = uploadCopy
+                    if (copy == null) {
+                        val made = freshCopy(sender, sid, d.path)
+                        copy = made.getOrNull()
+                        if (copy == null) {
+                            val e = made.exceptionOrNull()
+                            // The downloaded file is gone (a storage cleaning deleted it): download it again.
+                            if (e is java.io.FileNotFoundException || e is kotlin.io.NoSuchFileException || !File(d.path).exists()) {
+                                log.warn("[$who] הקובץ שהורד להודעה $sid חסר — מוריד שוב")
+                                runCatching { d.owner.deleteLocal(d.fileId) }
+                                downloaded = null
+                                if (++attempts >= 3) {
+                                    if (!failHandOff) report.failed()
+                                    return Delivery.Failed
+                                }
+                                delay(5_000)
+                                continue
+                            }
+                            log.error("[$who] הכנת קובץ להעלאה נכשלה: ${e?.message}")
+                            if (!failHandOff) report.failed()
+                            return Delivery.Failed
+                        }
+                        uploadCopy = copy
+                    }
                     Copier.uploadContent(msg, copy.absolutePath, job.stripLinks, captionHead)
                 } else {
                     Copier.copyContent(msg, job.stripLinks, captionHead, keepOriginalCaption = keepOriginal)
@@ -1025,6 +1044,12 @@ class JobRunner(
                             log.warn("[$who] החשבון התנתק לפני שהודעה $sid נשלחה")
                             if (!failHandOff) report.failed()
                             return Delivery.Failed
+                        }
+                        // TDLib does not know the target (its message db was reset): not counted as failed and its
+                        // position is kept; the run restarts on the error path and finds the chat again.
+                        if (isChatNotKnown(r.code, r.message)) {
+                            log.warn("[$who] שליחת הודעה $sid: ${r.code} ${r.message} — מאתר מחדש את הערוצים")
+                            throw ChatNotKnown(sender.tag)
                         }
                         // Not counted as failed and its position is kept: the run stops, a manual start resumes from it.
                         if (isNoWriteRight(r.message)) throw SenderCannotPost(sender.tag, sender.account.isBot)

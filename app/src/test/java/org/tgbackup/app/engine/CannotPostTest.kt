@@ -71,4 +71,15 @@ class CannotPostTest {
         assertEquals(" — בוט צריך מספר ערוץ או @username, לא קישור הזמנה", inviteLinkHint("@x", "t.me/joinchat/abc"))
         assertEquals("", inviteLinkHint("@x", "-100123"))
     }
+
+    @Test
+    fun chatNotFoundIsAChatTdlibDoesNotKnow() {
+        assertTrue(isChatNotKnown(400, "Chat not found"))
+        assertTrue(isChatNotKnown(400, "chat NOT found"))
+        assertFalse(isChatNotKnown(403, "Chat not found"))
+        assertFalse(isChatNotKnown(400, "CHAT_WRITE_FORBIDDEN"))
+        assertFalse(isNoWriteRight("Chat not found"), "not a missing right: the run restarts instead of stopping")
+        val e = ChatNotKnown("A")
+        assertEquals("A", e.senderName)
+    }
 }

@@ -84,6 +84,22 @@ class ExportManager(
     private val _password = MutableStateFlow<PasswordRequest?>(null)
     val password: StateFlow<PasswordRequest?> = _password.asStateFlow()
 
+    /** Accounts with a login of the export session going on, with how many (the screen's and a job's may overlap). */
+    private val loggingIn = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /** True while a login of [id]'s export session runs: a refresh must not close its TDLib then. */
+    fun isLoggingIn(id: String): Boolean = (loggingIn[id] ?: 0) > 0
+
+    /** Runs [block] with [id] counted in [isLoggingIn]. */
+    internal suspend fun <T> trackLogin(id: String, block: suspend () -> T): T {
+        loggingIn.merge(id, 1, Int::plus)
+        try {
+            return block()
+        } finally {
+            loggingIn.computeIfPresent(id) { _, n -> if (n <= 1) null else n - 1 }
+        }
+    }
+
     private val _running = MutableStateFlow<RunningExport?>(null)
     val running: StateFlow<RunningExport?> = _running.asStateFlow()
 
@@ -148,6 +164,12 @@ class ExportManager(
 
     /** Logs the export session in by confirming a QR token with the account's TDLib session. */
     suspend fun login(account: Account): Result<Unit> = runCatching {
+        // Counted before the refresh check below: a refresh that begins after it sees the login (AccountManager asks
+        // JobManager.accountInUse under its mutex) and skips the account.
+        trackLogin(account.id) { loginTracked(account) }
+    }
+
+    private suspend fun loginTracked(account: Account) {
         val tdlib = accounts[account.id] ?: error("החשבון לא מחובר ב-TG Backup")
         if (!tdlib.isReady) error("החשבון לא מחובר ב-TG Backup")
         // Its TDLib instance is being closed and reopened: confirming a QR token now would fail half way.
@@ -155,7 +177,7 @@ class ExportManager(
         val me = tdlib.client.getMe().getOrNull() ?: error("לא ניתן לקרוא את פרטי החשבון")
         val c = client(account)
         val login = MtpLogin(c)
-        if (login.isLoggedIn && login.checkSession()) return@runCatching
+        if (login.isLoggedIn && login.checkSession()) return
         login.loginWithQr(
             expectedUserId = me.id,
             confirm = { link ->

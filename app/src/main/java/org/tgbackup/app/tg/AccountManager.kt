@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -18,6 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import dev.g000sha256.tdl.dto.Chat
 import org.tgbackup.app.data.Account
 import org.tgbackup.app.engine.LogBus
 import org.tgbackup.app.engine.SentryOnce
@@ -255,20 +257,31 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         }
 
         // The old instance is really Closed and no new one exists yet: the only moment the message db may be reset.
+        val oldChats = old.chatCacheSnapshot()
         val backup = maybeResetDb(old, id, onStep, facts)
 
-        val (fresh, openFail) = reopen(old, id, onStep)
+        // After a reset TDLib no longer knows the chats (their access hashes went with db.sqlite): the new instance
+        // finds them again itself instead of trusting the old Chat objects.
+        val (fresh, openFail) = reopen(old, id, onStep, if (backup == null) oldChats else emptyMap())
         if (fresh == null) return openFail
         log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
 
-        if (awaitReadyFor(fresh, onStep)) return finishReady(fresh, id, onStep, facts, now)
-        if (backup == null) {
+        val ready = awaitReadyFor(fresh, onStep)
+        if (ready && backup == null) return finishReady(fresh, id, onStep, facts, now)
+        if (!ready && backup == null) {
             log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק'")
             return RefreshResult.Failed
         }
+        backup!!
+        if (ready) {
+            val missing = warmUp(fresh, oldChats.values.map { it.id }.distinct(), onStep)
+            if (missing == 0) return finishReady(fresh, id, onStep, facts, now)
+            log.warn("[${fresh.tag}] 🔄 אחרי איפוס לא נמצאו $missing צ'אטים — מחזיר את המסד מהגיבוי")
+        } else {
+            log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק' אחרי איפוס — מחזיר את מסד ההודעות מהגיבוי")
+        }
 
-        // Not Ready after a db reset: close the new instance, put the old db back and open again.
-        log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק' אחרי איפוס — מחזיר את מסד ההודעות מהגיבוי")
+        // Close the new instance, put the old db back and open again.
         fresh.setRefreshStep("סוגר")
         if (!fresh.closeForRefresh(CLOSE_WAIT_MS)) {
             fresh.setRefreshStep(null)
@@ -278,7 +291,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         fresh.setRefreshStep(null)
         // Nothing is open on the directory now (a real Closed), so the files can be moved back.
         val restored = try {
-            DbReset.restore(dirFor(id), backup)
+            DbReset.restore(dirFor(id), backup, note = { log.error("[${old.tag}] 🔄 $it") })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -286,6 +299,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         }
         facts.dbReset = "rolled_back"
         facts.resetEvent = "rolled_back"
+        markRolledBack(old.tag, id)
         if (restored) log.warn("[${old.tag}] 🔄 מסד ההודעות הוחזר מהגיבוי")
         else log.error("[${old.tag}] 🔄 החזרת מסד ההודעות מהגיבוי לא הושלמה — מה שנשאר נמצא ב-${backup.absolutePath}")
         if (shuttingDown) {
@@ -293,11 +307,50 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             log.info("[${old.tag}] 🔄 התוכנה נסגרת — לא נפתח מופע חדש")
             return RefreshResult.Skipped
         }
-        val (again, againFail) = reopen(old, id, onStep)
+        // A restored db knows the old chats again; an emptied one (restore failed) does not.
+        val (again, againFail) = reopen(old, id, onStep, if (restored) oldChats else emptyMap())
         if (again == null) return againFail
         if (awaitReadyFor(again, onStep)) return finishReady(again, id, onStep, facts, now)
         log.warn("[${again.tag}] 🔄 לא חזר ל-Ready תוך 5 דק' גם אחרי החזרת המסד")
         return RefreshResult.Failed
+    }
+
+    /**
+     * After a db reset and Ready: makes sure the new instance knows every chat the old one had resolved (see
+     * [AccountClient.ensureKnown]), within [WARM_UP_MS]. Returns how many are still unknown (all of them on a timeout
+     * or an error).
+     */
+    private suspend fun warmUp(fresh: AccountClient, chatIds: List<Long>, onStep: (String) -> Unit): Int {
+        if (chatIds.isEmpty()) return 0
+        fresh.setRefreshStep("מאתר ערוצים")
+        safeStep { onStep("🔄 רענון: מאתר מחדש ערוצים של ${fresh.tag}") }
+        return try {
+            withTimeoutOrNull(WARM_UP_MS) { fresh.ensureKnown(chatIds) }?.size ?: chatIds.size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("[${fresh.tag}] 🔄 איתור הערוצים אחרי איפוס נכשל: ${e.message ?: e::class.simpleName}")
+            chatIds.size
+        } finally {
+            fresh.setRefreshStep(null)
+        }
+    }
+
+    /** When each account's reset was last rolled back, kept also in memory (a failed write must not allow a new reset). */
+    private val rolledBackAt = ConcurrentHashMap<String, Long>()
+
+    /** The newest db reset in this app, kept also in memory (a failed write must not lift the 8-hour gap). */
+    @Volatile
+    private var lastResetInMemory = 0L
+
+    private fun markRolledBack(tag: String, id: String) {
+        val at = System.currentTimeMillis()
+        rolledBackAt[id] = at
+        try {
+            DbReset.writeRolledBack(dirFor(id), at)
+        } catch (e: Exception) {
+            log.warn("[$tag] 🔄 שמירת זמן ההחזרה מהגיבוי נכשלה: ${e.message ?: e::class.simpleName}")
+        }
     }
 
     /**
@@ -312,9 +365,11 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             val dbBytes = File(dir, "db/db.sqlite").length() // measured before anything moves
             facts.dbSizeMbBefore = dbBytes / MB
             val at = System.currentTimeMillis()
-            if (!DbReset.shouldReset(old.account.isBot, dbBytes, DbReset.readLast(rootDir), at)) return null
+            val last = maxOf(DbReset.readLast(rootDir), lastResetInMemory)
+            val rolledBack = maxOf(DbReset.readRolledBack(dir), rolledBackAt[id] ?: 0L)
+            if (!DbReset.shouldReset(old.account.isBot, dbBytes, last, at, rolledBack)) return null
             safeStep { onStep("🔄 רענון: מאפס את מסד ההודעות של ${old.tag}") }
-            val backup = DbReset.backup(dir, at)
+            val backup = DbReset.backup(dir, at, note = { log.error("[${old.tag}] 🔄 $it") })
             if (backup == null) {
                 facts.resetEvent = "skipped_rename_failed"
                 log.warn("[${old.tag}] 🔄 איפוס מסד ההודעות בוטל — העברת הקבצים לגיבוי נכשלה (הכל הוחזר למקומו)")
@@ -322,6 +377,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             }
             facts.dbReset = "true"
             facts.resetEvent = "ok"
+            lastResetInMemory = at
             try {
                 DbReset.writeLast(rootDir, at)
             } catch (e: Exception) {
@@ -342,13 +398,15 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     /**
      * Creates and starts a new instance for [id] (the caller made sure nothing is open on its directory) and puts it in
-     * the map. On failure returns (null, result): Stuck when a half-made instance did not close (it stays in the map so
+     * the map, with [chats] as its chat cache. On failure returns (null, result): Stuck when a half-made instance did not close (it stays in the map so
      * nothing opens another), otherwise Failed with the account dropped.
      */
-    private suspend fun reopen(old: AccountClient, id: String, onStep: (String) -> Unit): Pair<AccountClient?, RefreshResult> {
+    private suspend fun reopen(
+        old: AccountClient, id: String, onStep: (String) -> Unit, chats: Map<String, Chat>,
+    ): Pair<AccountClient?, RefreshResult> {
         var created: AccountClient? = null
         return try {
-            AccountClient(old.account, dirFor(id), log, old.chatCacheSnapshot()).also {
+            AccountClient(old.account, dirFor(id), log, chats).also {
                 created = it
                 it.setRefreshStep("פותח מחדש")
                 safeStep { onStep("🔄 רענון: פותח מחדש את ${old.tag}") }
@@ -403,15 +461,27 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     }
 
     /**
-     * Runs [AccountClient.optimizeStorage] (up to 2 minutes). Returns (deleted files, deleted MB) or null on a failure,
-     * which is only logged. The caller holds [mutex] and checked that [c] is quiet and no job uses it.
+     * Runs [AccountClient.optimizeStorage] and waits for TDLib's answer up to [OPTIMIZE_WAIT_MS] (30 minutes; logged
+     * once after 2): a job must not start while TDLib still deletes files. Returns (deleted files, deleted MB) or null
+     * on a failure, which is only logged. The caller holds [mutex] and an open [gate] entry for [id], and checked
+     * that [c] is quiet and no job uses it.
      */
     private suspend fun cleanStorage(c: AccountClient, id: String, at: Long): Pair<Int, Long>? {
         return try {
-            val r = withTimeoutOrNull(OPTIMIZE_WAIT_MS) { c.optimizeStorage() }
+            val r = coroutineScope {
+                val slow = launch {
+                    delay(OPTIMIZE_SLOW_MS)
+                    log.warn("[${c.tag}] 🧹 ניקוי אחסון עדיין רץ אחרי 2 דק' — ממתין לסיומו (עד 30 דק')")
+                }
+                try {
+                    withTimeoutOrNull(OPTIMIZE_WAIT_MS) { c.optimizeStorage() }
+                } finally {
+                    slow.cancel()
+                }
+            }
             when {
                 r == null -> {
-                    log.warn("[${c.tag}] 🧹 ניקוי אחסון לא הסתיים תוך 2 דק'")
+                    log.warn("[${c.tag}] 🧹 ניקוי אחסון לא הסתיים תוך 30 דק'")
                     null
                 }
                 r.isFailure -> {
@@ -490,10 +560,19 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         }
     }
 
+    /** Until when maintenance leaves an account alone that had an open send (in memory). */
+    private val notQuietUntil = ConcurrentHashMap<String, Long>()
+
     private suspend fun maintainOne(id: String, isBusy: (String) -> Boolean, now: Long) {
         if (gate.inProgress(id) || gate.isStuck(id) || isBusy(id)) return
         val c = _clients.value[id] ?: return
         if (!c.isReady) return
+        // Not quiet: checked again only in an hour (every 10 minutes would log a skip 144 times a day).
+        notQuietUntil[id]?.let { if (now < it) return else notQuietUntil.remove(id) }
+        if (!c.isQuiet()) {
+            notQuietUntil[id] = now + NOT_QUIET_RETRY_MS
+            return
+        }
         if (now - c.usage.createdAt >= IdleRefresh.AGE_MS) {
             if (beginRefresh(listOf(id)).isEmpty()) return
             idleRefreshStarts.incrementAndGet()
@@ -503,12 +582,21 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         val last = lastOptimizeAt[id] ?: c.usage.createdAt
         if (now - last < StorageClean.GAP_MS) return
         mutex.withLock {
-            // Checked again under the mutex: no refresh, sync, logout or purge can replace the instance meanwhile.
-            val cur = _clients.value[id]
-            if (cur !== c || !cur.isReady || gate.inProgress(id) || gate.isStuck(id) || isBusy(id) || !cur.isQuiet()) {
-                return@withLock
+            // An open gate entry while TDLib deletes files: a job's start, an export login and the periodic check wait.
+            if (gate.begin(id) == null) return@withLock
+            try {
+                // Checked again under the mutex and the gate: no refresh, sync, logout or purge can replace the
+                // instance meanwhile, and a job that started before the entry opened is seen here.
+                val cur = _clients.value[id]
+                if (cur !== c || !cur.isReady || gate.isStuck(id) || isBusy(id)) return@withLock
+                if (!cur.isQuiet()) {
+                    notQuietUntil[id] = now + NOT_QUIET_RETRY_MS
+                    return@withLock
+                }
+                cleanStorage(cur, id, now)
+            } finally {
+                gate.finish(id, RefreshResult.Skipped)
             }
-            cleanStorage(cur, id, now)
         }
     }
 
@@ -520,7 +608,10 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     private companion object {
         const val CLOSE_WAIT_MS = 600_000L
         const val READY_WAIT_MS = 300_000L
-        const val OPTIMIZE_WAIT_MS = 120_000L
+        const val OPTIMIZE_WAIT_MS = 1_800_000L
+        const val OPTIMIZE_SLOW_MS = 120_000L
+        const val WARM_UP_MS = 600_000L
+        const val NOT_QUIET_RETRY_MS = 3_600_000L
         const val MB = 1_048_576L
     }
 }

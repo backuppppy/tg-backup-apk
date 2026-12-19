@@ -8,73 +8,151 @@ object DbReset {
     const val MIN_GAP_MS = 28_800_000L
     const val BACKUP_KEEP_MS = 86_400_000L
 
-    private const val PREFIX = "db-reset-"
-    private val FILES = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")
+    /** An account whose reset was rolled back is not reset again for this long (7 days). */
+    const val ROLLED_BACK_GAP_MS = 604_800_000L
 
-    fun shouldReset(isBot: Boolean, dbBytes: Long, lastResetAt: Long, now: Long): Boolean =
-        !isBot && dbBytes >= THRESHOLD_BYTES && now - lastResetAt >= MIN_GAP_MS
+    private const val PREFIX = "db-reset-"
+    private const val ROLLED_BACK_FILE = "db-reset-rolled-back.txt"
+    internal val FILES = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")
+
+    fun shouldReset(isBot: Boolean, dbBytes: Long, lastResetAt: Long, now: Long, rolledBackAt: Long): Boolean =
+        !isBot && dbBytes >= THRESHOLD_BYTES && now - lastResetAt >= MIN_GAP_MS &&
+            (rolledBackAt == 0L || now - rolledBackAt >= ROLLED_BACK_GAP_MS)
 
     private fun lastFile(rootDir: File) = File(File(rootDir, "tdlib"), "db-reset-last.txt")
 
-    fun readLast(rootDir: File): Long =
+    fun readLast(rootDir: File): Long = readStamp(lastFile(rootDir))
+
+    fun writeLast(rootDir: File, at: Long) = writeStamp(lastFile(rootDir), at)
+
+    /** When this account's reset was last rolled back (accountDir/db-reset-rolled-back.txt), 0 when never. */
+    fun readRolledBack(accountDir: File): Long = readStamp(File(accountDir, ROLLED_BACK_FILE))
+
+    fun writeRolledBack(accountDir: File, at: Long) = writeStamp(File(accountDir, ROLLED_BACK_FILE), at)
+
+    private fun readStamp(f: File): Long =
         try {
-            lastFile(rootDir).takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() ?: 0L
+            f.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() ?: 0L
         } catch (_: Exception) {
             0L
         }
 
-    fun writeLast(rootDir: File, at: Long) {
-        val f = lastFile(rootDir)
+    private fun writeStamp(f: File, at: Long) {
         f.parentFile?.mkdirs()
         f.writeText(at.toString())
     }
 
-    /** Moves db.sqlite(+wal/shm) into accountDir/db-reset-<now>/. On any failure everything is put back and null returned. */
+    private val defaultRename: (File, File) -> Boolean = { a, b -> a.renameTo(b) }
+    private val defaultDelete: (File) -> Boolean = { it.delete() }
+    private val defaultPause: () -> Unit = { Thread.sleep(500) }
+
+    /** One rename, tried a second time after [pause] (Windows may hold a file for a moment); an exception counts as false. */
+    private fun renameTwice(a: File, b: File, rename: (File, File) -> Boolean, pause: () -> Unit): Boolean {
+        if (runCatching { rename(a, b) }.getOrDefault(false)) return true
+        pause()
+        return runCatching { rename(a, b) }.getOrDefault(false)
+    }
+
+    /**
+     * Deletes db.sqlite(+wal/shm) from [db], so TDLib starts an empty message database (td.binlog stays). True when
+     * none of them is left.
+     */
+    private fun wipeSqlite(db: File, delete: (File) -> Boolean): Boolean {
+        // Each one is tried, also after a failure.
+        for (n in FILES) {
+            val f = File(db, n)
+            if (f.exists()) runCatching { delete(f) }
+        }
+        return FILES.none { File(db, it).exists() }
+    }
+
+    private fun present(dir: File): String = FILES.filter { File(dir, it).exists() }.joinToString().ifEmpty { "כלום" }
+
+    /**
+     * Moves db.sqlite(+wal/shm) into accountDir/db-reset-<now>/. Each rename is tried twice. On a failure the files
+     * already moved are put back and null is returned. If putting them back fails too, the reset is completed instead
+     * (the rest is moved, whatever still stays in db/ is deleted, so no -wal/-shm is left without its db.sqlite), the
+     * backup folder is returned and [note] tells the real state.
+     */
     fun backup(
         accountDir: File,
         now: Long,
-        rename: (File, File) -> Boolean = { a, b -> a.renameTo(b) },
+        rename: (File, File) -> Boolean = defaultRename,
+        delete: (File) -> Boolean = defaultDelete,
+        pause: () -> Unit = defaultPause,
+        note: (String) -> Unit = {},
     ): File? {
         val db = File(accountDir, "db")
         if (!File(db, "db.sqlite").isFile) return null
         val dir = File(accountDir, PREFIX + now)
         if (!dir.isDirectory && !dir.mkdirs()) return null
         val moved = mutableListOf<String>()
-        var ok = true
-        try {
-            for (n in FILES) {
-                val src = File(db, n)
-                if (!src.exists()) continue
-                if (rename(src, File(dir, n))) moved += n else { ok = false; break }
-            }
-        } catch (_: Exception) {
-            ok = false
+        var failed: String? = null
+        for (n in FILES) {
+            val src = File(db, n)
+            if (!src.exists()) continue
+            if (renameTwice(src, File(dir, n), rename, pause)) moved += n else { failed = n; break }
         }
-        if (ok) return dir
+        if (failed == null) return dir
+        var back = true
         for (n in moved.reversed()) {
-            try { File(dir, n).renameTo(File(db, n)) } catch (_: Exception) {}
+            if (!renameTwice(File(dir, n), File(db, n), rename, pause)) { back = false; break }
         }
-        dir.delete()
-        return null
+        if (back) {
+            dir.delete()
+            return null
+        }
+        // Half moved and cannot be put back: finish the reset rather than leave a broken database.
+        for (n in FILES) {
+            val src = File(db, n)
+            if (src.exists()) renameTwice(src, File(dir, n), rename, pause)
+        }
+        val empty = wipeSqlite(db, delete)
+        note(
+            "העברת $failed לגיבוי נכשלה וגם החזרת הקבצים נכשלה — האיפוס הושלם: בגיבוי ${present(dir)}; " +
+                if (empty) "המסד ב-db ריק" else "ב-db נשארו ${present(db)} (המחיקה נכשלה)",
+        )
+        return dir
     }
 
-    /** Puts backed-up files back into accountDir/db/, replacing whatever is there. */
-    fun restore(accountDir: File, backupDir: File): Boolean {
+    /**
+     * Puts backed-up files back into accountDir/db/, replacing whatever is there; stops at the first failed delete or
+     * rename (each rename is tried twice). On any failure (also a backup without db.sqlite) the sqlite files in db/
+     * are deleted, so TDLib starts an empty database (td.binlog is whole) and no -wal/-shm stays without its
+     * db.sqlite; [note] tells the real state. The backup folder is deleted only on success.
+     */
+    fun restore(
+        accountDir: File,
+        backupDir: File,
+        rename: (File, File) -> Boolean = defaultRename,
+        delete: (File) -> Boolean = defaultDelete,
+        pause: () -> Unit = defaultPause,
+        note: (String) -> Unit = {},
+    ): Boolean {
         val db = File(accountDir, "db").apply { mkdirs() }
-        var ok = true
-        for (n in FILES) {
-            val src = File(backupDir, n)
-            val dst = File(db, n)
-            if (src.exists()) {
-                if (dst.exists()) dst.delete()
-                if (!src.renameTo(dst)) ok = false
-            } else if (dst.exists()) {
-                // the backup had no such file (e.g. no -wal); a stale fresh one must not stay
-                dst.delete()
+        val problem: String? = run {
+            if (!File(backupDir, "db.sqlite").isFile) return@run "בגיבוי אין db.sqlite"
+            // What the fresh instance made goes first (also a -wal the backup did not have).
+            for (n in FILES) {
+                val dst = File(db, n)
+                if (dst.exists() && !runCatching { delete(dst) }.getOrDefault(false)) return@run "מחיקת $n החדש נכשלה"
             }
+            for (n in FILES) {
+                val src = File(backupDir, n)
+                if (src.exists() && !renameTwice(src, File(db, n), rename, pause)) return@run "החזרת $n נכשלה"
+            }
+            null
         }
-        if (ok) backupDir.delete()
-        return ok
+        if (problem == null) {
+            backupDir.delete()
+            return true
+        }
+        val empty = wipeSqlite(db, delete)
+        note(
+            "$problem — " + (if (empty) "המסד נמחק, TDLib יתחיל ממסד ריק" else "ב-db נשארו ${present(db)} (המחיקה נכשלה)") +
+                "; בגיבוי נשארו ${present(backupDir)}",
+        )
+        return false
     }
 
     /** Deletes the contents of accountDir/files/, keeping the folder itself. */

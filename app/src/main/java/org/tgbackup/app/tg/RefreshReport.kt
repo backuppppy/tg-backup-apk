@@ -72,6 +72,8 @@ object RefreshReport {
     private fun capture(text: String, level: SentryLevel, f: Pair<Map<String, String>, Map<String, String>>) {
         runCatching {
             Sentry.captureMessage(text, level) { s ->
+                // Breadcrumbs may hold log lines with names or chats (Android adds them by itself): never sent here.
+                s.clearBreadcrumbs()
                 f.first.forEach { (k, v) -> s.setTag(k, v) }
                 f.second.forEach { (k, v) -> s.setExtra(k, v) }
             }

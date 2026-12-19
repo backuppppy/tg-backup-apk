@@ -133,7 +133,8 @@ class JobManager(
      * True when [id] is used by a job or an export. Takes only [clockLock] and the export state, never the account
      * manager's mutex, so the maintenance loop can call it from inside that mutex.
      */
-    fun accountInUse(id: String): Boolean = isAccountBusy(id) || exports().running.value?.accountId == id
+    fun accountInUse(id: String): Boolean =
+        isAccountBusy(id) || exports().running.value?.accountId == id || exports().isLoggingIn(id)
 
     /** Opens a refresh for each account that can have one; returns those. A test replaces it. */
     internal var beginAccounts: (List<String>) -> List<String> = { accounts.beginRefresh(it) }
