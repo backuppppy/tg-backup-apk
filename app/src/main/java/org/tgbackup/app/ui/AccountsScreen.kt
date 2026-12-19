@@ -121,6 +121,7 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
     val scope = rememberCoroutineScope()
     val auth by (client?.auth ?: remember { MutableStateFlow<AuthUi>(AuthUi.Unsupported("חסרים API ID / Hash")) }).collectAsState()
     val error by (client?.lastError ?: remember { MutableStateFlow<String?>(null) }).collectAsState()
+    val refreshStep by (client?.refreshStep ?: remember { MutableStateFlow<String?>(null) }).collectAsState()
     val exportPrefs by app.exports.prefs.collectAsState()
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -157,7 +158,8 @@ private fun AccountCard(acc: Account, client: AccountClient?, onEdit: () -> Unit
                 is AuthUi.Unsupported -> MaterialTheme.colorScheme.error
                 else -> MaterialTheme.colorScheme.onSurface
             }
-            val regularText = (auth as? AuthUi.Ready)?.let { if (acc.isBot) "🤖 בוט מחובר כ-${it.display}" else "✅ סשן רגיל: מחובר כ-${it.display}" }
+            val regularText = refreshStep?.let { step -> if (acc.isBot) "🤖 בוט: 🔄 מתרענן — $step" else "📱 סשן רגיל: 🔄 מתרענן — $step" }
+                ?: (auth as? AuthUi.Ready)?.let { if (acc.isBot) "🤖 בוט מחובר כ-${it.display}" else "✅ סשן רגיל: מחובר כ-${it.display}" }
                 ?: if (acc.isBot) "🤖 בוט: ${auth.label}" else "📱 סשן רגיל: ${auth.label}"
             Text(regularText, color = regularColor)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }

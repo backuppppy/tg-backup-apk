@@ -52,7 +52,7 @@ class App : Application() {
         SentryOnce.init(filesDir)
         log = LogBus(filesDir)
         store = Store(filesDir)
-        accounts = AccountManager(filesDir, log)
+        accounts = AccountManager(filesDir, log) { "native ${android.os.Debug.getNativeHeapAllocatedSize() / 1048576}MB" }
         jobs = JobManager(store, accounts, log, scope) { exports }
         exports = ExportManager(filesDir, accounts, log)
         // Official releases only: checked now and once a day while the process lives.

@@ -85,7 +85,10 @@ class MemoryWatch(
             val perMsg = kbPerMessage(growth, n)
             val line = "זיכרון: ${m.describe()} | הועתקו מאז ההפעלה ${"%,d".format(n)}" +
                 (perMsg?.let { " | גידול ~$it KB להודעה" } ?: "")
-            if (logNow) log.info("$line | מסדי TDLib ${"%,d".format(tdlibDbBytes() / MB)}MB")
+            if (logNow) {
+                log.info("$line | מסדי TDLib ${"%,d".format(tdlibDbBytes() / MB)}MB")
+                accounts.usageLine().takeIf { it.isNotEmpty() }?.let { log.info(it) }
+            }
             alarm.check(m.nativeHeap)?.let { pct ->
                 log.warn("הזיכרון של TDLib עבר $pct% מה-RAM של הטלפון — $line")
                 SentryOnce.message("memory-high|${BuildConfig.VERSION_NAME}|$pct", "TDLib memory passed $pct% of the phone's RAM", SentryLevel.WARNING) { s ->

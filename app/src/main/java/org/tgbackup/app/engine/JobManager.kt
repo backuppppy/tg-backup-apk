@@ -77,6 +77,8 @@ class JobManager(
     private val passRefreshGap: Long = 60_000,
     /** The most of one clock segment that counts as run time: anything longer is the PC asleep. */
     private val maxSegment: Long = MAX_TICKS_PER_SEGMENT * runTick,
+    /** After a stop, how long to wait before the job's accounts that no other job uses are refreshed. */
+    private val refreshDelay: Long = 60_000,
     private val exports: () -> ExportManager,
 ) {
     private val _statuses = MutableStateFlow<Map<String, JobStatus>>(emptyMap())
@@ -91,6 +93,12 @@ class JobManager(
     /** Every run not completed yet, with its job: the current ones and stopped ones still cancelling. */
     private val live = ConcurrentHashMap<CoJob, String>()
 
+    /** Registers [run] as a live (not completed) run of [jobId], for a test of a run that cancels slowly. */
+    internal fun addLiveRunForTest(run: CoJob, jobId: String) {
+        live[run] = jobId
+        run.invokeOnCompletion { live.remove(run) }
+    }
+
     /** [latestTick], for a test of its default. */
     internal val latestTickMs: Long get() = latestTick
 
@@ -101,6 +109,15 @@ class JobManager(
     private val passReadAt = ConcurrentHashMap<String, Long>()
     private val passReading = ConcurrentHashMap.newKeySet<String>()
     private val pauseFlags = ConcurrentHashMap<String, MutableStateFlow<Boolean>>()
+
+    /** Refreshes accounts already begun by [beginAccounts]; a test replaces it. */
+    internal var refreshAccounts: suspend (List<String>, String) -> Unit = { ids, reason -> accounts.runRefresh(ids, reason) }
+
+    /** Opens a refresh for each account that can have one; returns those. A test replaces it. */
+    internal var beginAccounts: (List<String>) -> List<String> = { accounts.beginRefresh(it) }
+
+    /** Jobs whose accounts have a refresh scheduled after a stop (one at a time per job). */
+    private val refreshPending = ConcurrentHashMap.newKeySet<String>()
 
     /** A run's clock: since when its time is not in Progress.runMillis yet. */
     private class Segment(val run: CoJob, val since: Long)
@@ -149,6 +166,7 @@ class JobManager(
         // The clock writes every runTick, so a longer segment means the PC slept (or the program was frozen)
         // in between: that time is not run time. At most two ticks of it count (the part before the sleep is unknown).
         val counted = (now - seg.since).coerceIn(0, maxSegment)
+        store.config.value.jobs.firstOrNull { it.id == jobId }?.accountIds?.forEach { accounts[it]?.usage?.addWork(counted) }
         store.saveProgress(jobId) { it.copy(runMillis = it.runMillis + counted) }
         if (goOn) runSegments[jobId] = Segment(seg.run, now) else runSegments.remove(jobId)
         val total = store.progress(jobId).runMillis
@@ -267,6 +285,12 @@ class JobManager(
                     withTimeoutOrNull(10_000) {
                         accounts.clients.first { m -> current.accountIds.any { it in m } }
                     }
+                    // An account being refreshed has its client closed and reopened: the run takes it only after.
+                    if (current.accountIds.any { accounts.gate.inProgress(it) }) {
+                        setStatus(jobId) { it.copy(phase = "🔄 ממתין לרענון החשבונות…") }
+                        log.info("[$label] 🔄 ממתין לסיום רענון החשבונות")
+                    }
+                    accounts.awaitIdle(current.accountIds)
                     // Regular accounts first: the first one reads the source (with bots only, a bot reads it).
                     val clients = current.accountIds.mapNotNull { accounts[it] }.sortedBy { it.account.isBot }
                     if (clients.isEmpty()) error("אף אחד מהחשבונות של המשימה לא מוגדר עם API ID")
@@ -397,13 +421,61 @@ class JobManager(
     } ?: false
 
     fun stop(jobId: String) {
+        // Read before anything changes: a forget after the job left the config has no accounts to refresh.
+        val accountIds = store.config.value.jobs.firstOrNull { it.id == jobId }?.accountIds.orEmpty()
+        // The runs this stop ends (a stopped one still cancelling included): the refresh waits for these only.
+        val stoppedRuns = live.filterValues { it == jobId }.keys.toList()
+        val hadRun = running[jobId] != null || stoppedRuns.isNotEmpty()
         store.updateConfig { it.copy(autoResume = it.autoResume - jobId) }
         running[jobId]?.let { run ->
             // The time up to now is the run's; a new run may start before this one's finally runs.
             flushRunTime(jobId, goOn = false, run = run)
             run.cancel()
         }
+        if (hadRun && accountIds.isNotEmpty()) {
+            scheduleRefreshAfterStop(jobId, accountIds, (stoppedRuns + listOfNotNull(running[jobId])).distinct())
+        }
         log.warn("[$jobId] נעצר")
+    }
+
+    /**
+     * Once [stoppedRuns] (the runs of [jobId] the stop ended) completed and [refreshDelay] passed, refreshes those of [accountIds] that no running job uses.
+     * The check and the opening of the refreshes are under [clockLock], where start() registers a run: a run
+     * registered before is seen as busy, one registered after finds the refresh open and waits for it (runJob).
+     * A run still cancelling (in [live]) keeps its job's accounts busy as well.
+     */
+    private fun scheduleRefreshAfterStop(jobId: String, accountIds: List<String>, stoppedRuns: List<CoJob>) {
+        if (!refreshPending.add(jobId)) return
+        scope.launch {
+            var begun = emptyList<String>()
+            try {
+                // Only the stopped runs: a new run of the same job started meanwhile is seen as busy below.
+                if (withTimeoutOrNull(600_000) { stoppedRuns.forEach { it.join() } } == null) {
+                    log.warn("[$jobId] 🔄 רענון אחרי עצירה בוטל: הריצה לא הסתיימה")
+                    return@launch
+                }
+                delay(refreshDelay)
+                begun = synchronized(clockLock) {
+                    val busy = store.config.value.jobs.filter { isRunning(it.id) || live.containsValue(it.id) }.flatMap { it.accountIds }.toSet()
+                    beginAccounts(accountIds.distinct().filter { it !in busy })
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("🔄 רענון אחרי עצירה נכשל: ${e.message ?: e::class.simpleName}")
+                return@launch
+            } finally {
+                refreshPending.remove(jobId)
+            }
+            if (begun.isEmpty()) return@launch
+            try {
+                refreshAccounts(begun, "עצירת משימה")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("🔄 רענון אחרי עצירה נכשל: ${e.message ?: e::class.simpleName}")
+            }
+        }
     }
 
     fun pause(jobId: String) {
@@ -476,6 +548,8 @@ class JobManager(
         if (source.isBlank()) return null
         // A regular account first: it reads the newest id from memory; a bot has to probe for it.
         val ac = job.accountIds.mapNotNull { accounts[it] }.sortedBy { it.account.isBot }.firstOrNull { it.isReady } ?: return null
+        // Its client is being closed and reopened: not read now (the caller's loop tries again later).
+        if (accounts.gate.inProgress(ac.account.id)) return null
         if (!refreshMayRead(isRunning(jobId), ac.account.isBot)) return null
         var chatId = 0L
         var chatTitle = ""

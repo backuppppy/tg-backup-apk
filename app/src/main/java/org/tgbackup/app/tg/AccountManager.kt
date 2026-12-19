@@ -1,20 +1,35 @@
 package org.tgbackup.app.tg
 
+import io.sentry.SentryLevel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.tgbackup.app.data.Account
 import org.tgbackup.app.engine.LogBus
+import org.tgbackup.app.engine.SentryOnce
 import java.io.File
 
 /** Keeps exactly one live [AccountClient] per configured account. */
-class AccountManager(private val rootDir: File, private val log: LogBus) {
+class AccountManager(private val rootDir: File, private val log: LogBus, private val memory: () -> String = { "" }) {
 
     private val _clients = MutableStateFlow<Map<String, AccountClient>>(emptyMap())
     val clients: StateFlow<Map<String, AccountClient>> = _clients.asStateFlow()
     private val mutex = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Open and stuck refreshes per account id (in memory only: a restart forgets a stuck account). */
+    val gate = RefreshGate<String>()
 
     private fun dirFor(id: String) = File(rootDir, "tdlib/$id")
 
@@ -30,7 +45,10 @@ class AccountManager(private val rootDir: File, private val log: LogBus) {
             val credentialsChanged = acc != null &&
                 (acc.apiId != client.account.apiId || acc.apiHash != client.account.apiHash || acc.phone != client.account.phone ||
                     acc.botToken != client.account.botToken)
-            if (acc == null || credentialsChanged) {
+            if ((acc == null || credentialsChanged) && gate.isStuck(id)) {
+                // Its instance may still be open on the directory: never close it again or open another one there.
+                log.warn("[${client.tag}] 🔄 החשבון תקוע ברענון — שינוי ההגדרות יחול אחרי הפעלה מחדש של התוכנה")
+            } else if (acc == null || credentialsChanged) {
                 client.close()
                 current.remove(id)
             } else if (acc != client.account) {
@@ -39,7 +57,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus) {
             }
         }
         for ((id, acc) in wanted) {
-            if (id !in current) {
+            if (id !in current && !gate.isStuck(id)) {
                 current[id] = AccountClient(acc, dirFor(id), log).also { it.start() }
             }
         }
@@ -48,6 +66,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus) {
 
     /** Logs the account out, wipes its local TDLib data and starts a fresh client ready for a new login. */
     suspend fun logout(id: String) = mutex.withLock {
+        if (leftAloneWhileStuck(id, "התנתקות")) return@withLock
         val client = _clients.value[id] ?: return@withLock
         client.logOutAndClose()
         client.dispose()
@@ -57,9 +76,126 @@ class AccountManager(private val rootDir: File, private val log: LogBus) {
     }
 
     /** Removes on-disk data for an account that was deleted from the config. */
+    /** One line with every account's instance activity; empty when there are no clients. */
+    fun usageLine(now: Long = System.currentTimeMillis()): String {
+        val all = clients.value.values
+        if (all.isEmpty()) return ""
+        return "פעילות חשבונות: " + all.joinToString(" | ") { "${it.tag}: ${it.usage.describe(now)}" }
+    }
+
     suspend fun purge(id: String) = mutex.withLock {
+        if (leftAloneWhileStuck(id, "מחיקה")) return@withLock
         _clients.value[id]?.let { it.logOutAndClose(); it.dispose() }
         _clients.value = _clients.value - id
         dirFor(id).deleteRecursively()
+    }
+
+    /** True (with a warning) when [id]'s refresh got stuck: its instance may still be open, so it is not touched. */
+    private fun leftAloneWhileStuck(id: String, what: String): Boolean {
+        if (!gate.isStuck(id)) return false
+        log.warn("[${_clients.value[id]?.tag ?: id}] 🔄 החשבון תקוע ברענון — $what תתאפשר אחרי הפעלה מחדש של התוכנה")
+        return true
+    }
+
+    // ── Refresh (restart an account's TDLib instance on the same directory) ──
+
+    /** Opens a refresh for each id that has none open and is not stuck; returns those ids. Starts nothing. */
+    fun beginRefresh(ids: Collection<String>): List<String> = ids.distinct().filter { gate.begin(it) != null }
+
+    /** Returns once no refresh is open for any of [ids]. */
+    suspend fun awaitIdle(ids: Collection<String>) = gate.awaitIdle(ids)
+
+    /**
+     * Refreshes each of [ids] (already opened by [beginRefresh]) one by one, and always finishes its gate entry,
+     * also on an error or a cancellation (an id not reached is finished as [RefreshResult.Skipped]).
+     */
+    suspend fun runRefresh(ids: List<String>, reason: String) {
+        val remaining = LinkedHashSet(ids)
+        var anyDone = false
+        try {
+            for (id in ids.distinct()) {
+                remaining.remove(id) // from here on [refreshOne] finishes it
+                val result = withContext(NonCancellable) { refreshOne(id, reason) }
+                if (result == RefreshResult.Done) anyDone = true
+            }
+        } finally {
+            for (id in remaining) gate.finish(id, RefreshResult.Skipped)
+            if (anyDone) {
+                scope.launch {
+                    delay(60_000)
+                    log.info("🔄 זיכרון אחרי רענון: ${memory()}")
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshOne(id: String, reason: String): RefreshResult {
+        var result = RefreshResult.Failed
+        try {
+            result = mutex.withLock { refreshLocked(id, reason) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log.error("[${_clients.value[id]?.tag ?: id}] 🔄 רענון נכשל: ${e.message ?: e::class.simpleName}")
+            result = RefreshResult.Failed
+        } finally {
+            gate.finish(id, result)
+        }
+        return result
+    }
+
+    /**
+     * Under [mutex], so no sync/logout/purge can open a second instance on the directory meanwhile. A new instance is
+     * opened only after the old one reported a real AuthorizationStateClosed.
+     */
+    private suspend fun refreshLocked(id: String, reason: String): RefreshResult {
+        val now = System.currentTimeMillis()
+        val old = _clients.value[id]
+        if (old == null || !old.isReady) return RefreshResult.Skipped
+        if (!old.isQuiet()) {
+            log.info("[${old.tag}] 🔄 דילוג על רענון — יש שליחה פתוחה")
+            return RefreshResult.Skipped
+        }
+        if (!RefreshPolicy.wantsAfterStop(old.usage, now)) return RefreshResult.Skipped
+
+        log.info("[${old.tag}] 🔄 רענון — סיבה: $reason | ${old.usage.describe(now)} | זיכרון לפני: ${memory()}")
+        old.setRefreshStep("סוגר")
+        if (!old.closeForRefresh()) {
+            old.setRefreshStep("נתקע — לא נסגר")
+            log.error("[${old.tag}] 🔄 החשבון לא נסגר תוך 10 דק' — לא נפתח מופע חדש; לא ינסה שוב עד הפעלה מחדש")
+            SentryOnce.message("refresh-stuck|$id", "refresh stuck: account did not close", SentryLevel.WARNING)
+            return RefreshResult.Stuck
+        }
+        val closedSec = (System.currentTimeMillis() - now) / 1000
+
+        val fresh = try {
+            AccountClient(old.account, dirFor(id), log, old.chatCacheSnapshot()).also {
+                it.setRefreshStep("פותח מחדש")
+                it.start()
+                _clients.value = _clients.value + (id to it)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // The old instance really closed, so dropping it is safe: the next sync opens a new one.
+            _clients.value = _clients.value - id
+            log.error("[${old.tag}] 🔄 פתיחה מחדש נכשלה: ${e.message ?: e::class.simpleName}")
+            return RefreshResult.Failed
+        }
+        log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
+
+        fresh.setRefreshStep("ממתין לחיבור")
+        val ready = try {
+            withTimeoutOrNull(300_000) { fresh.awaitReady() } != null
+        } finally {
+            fresh.setRefreshStep(null)
+        }
+        return if (ready) {
+            log.success("[${fresh.tag}] 🔄 רענון הושלם ב-${(System.currentTimeMillis() - now) / 1000} שנ' (Ready)")
+            RefreshResult.Done
+        } else {
+            log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק'")
+            RefreshResult.Failed
+        }
     }
 }
