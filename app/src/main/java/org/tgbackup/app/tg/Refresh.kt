@@ -5,12 +5,13 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** When a stopped account's TDLib instance is worth restarting: enough age and enough accumulated activity. */
 object RefreshPolicy {
-    const val AFTER_STOP_WORK_MS = 3_600_000L
-    const val AFTER_STOP_HANDLED = 2_000L
+    // TEST BUILD (branch test-refresh-15min): short thresholds — never merge into main
+    const val AFTER_STOP_WORK_MS = 300_000L
+    const val AFTER_STOP_HANDLED = 100L
     const val MIN_AGE_MS = 600_000L
-    const val PERIODIC_WORK_MS = 43_200_000L
-    const val PERIODIC_HANDLED = 1_000L
-    const val PERIODIC_BACKOFF_MS = 1_800_000L
+    const val PERIODIC_WORK_MS = 900_000L
+    const val PERIODIC_HANDLED = 50L
+    const val PERIODIC_BACKOFF_MS = 300_000L
 
     fun wantsAfterStop(u: AccountUsage, now: Long): Boolean =
         now - u.createdAt >= MIN_AGE_MS && (u.workMs >= AFTER_STOP_WORK_MS || u.handled >= AFTER_STOP_HANDLED)

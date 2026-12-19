@@ -18,17 +18,17 @@ class RefreshTest {
     @Test
     fun periodicDueNeedsBothWorkAndMessages() {
         val now = 100_000_000L
-        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = 43_200_000L, handled = 999)), now, 0L))
-        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = 43_199_999L, handled = 5000)), now, 0L))
-        assertTrue(RefreshPolicy.periodicDue(listOf(usage(work = 43_200_000L, handled = 1000)), now, 0L))
+        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = RefreshPolicy.PERIODIC_WORK_MS, handled = (RefreshPolicy.PERIODIC_HANDLED - 1).toInt())), now, 0L))
+        assertFalse(RefreshPolicy.periodicDue(listOf(usage(work = RefreshPolicy.PERIODIC_WORK_MS - 1, handled = (RefreshPolicy.PERIODIC_HANDLED * 5).toInt())), now, 0L))
+        assertTrue(RefreshPolicy.periodicDue(listOf(usage(work = RefreshPolicy.PERIODIC_WORK_MS, handled = RefreshPolicy.PERIODIC_HANDLED.toInt())), now, 0L))
     }
 
     @Test
     fun periodicDueWaitsBackoff() {
         val now = 100_000_000L
-        val u = listOf(usage(work = 43_200_000L, handled = 1000))
-        assertFalse(RefreshPolicy.periodicDue(u, now, now - 1_799_999L))
-        assertTrue(RefreshPolicy.periodicDue(u, now, now - 1_800_000L))
+        val u = listOf(usage(work = RefreshPolicy.PERIODIC_WORK_MS, handled = RefreshPolicy.PERIODIC_HANDLED.toInt()))
+        assertFalse(RefreshPolicy.periodicDue(u, now, now - (RefreshPolicy.PERIODIC_BACKOFF_MS - 1)))
+        assertTrue(RefreshPolicy.periodicDue(u, now, now - RefreshPolicy.PERIODIC_BACKOFF_MS))
     }
 
     @Test
@@ -39,22 +39,22 @@ class RefreshTest {
 
     @Test
     fun freshAccountIsNotRefreshed() {
-        assertFalse(RefreshPolicy.wantsAfterStop(usage(work = 36_000_000L), 599_999L))
+        assertFalse(RefreshPolicy.wantsAfterStop(usage(work = RefreshPolicy.AFTER_STOP_WORK_MS * 10), RefreshPolicy.MIN_AGE_MS - 1))
     }
 
     @Test
-    fun hourOfWorkIsEnough() {
-        assertTrue(RefreshPolicy.wantsAfterStop(usage(work = 3_600_000L), 700_000L))
+    fun enoughWorkIsEnough() {
+        assertTrue(RefreshPolicy.wantsAfterStop(usage(work = RefreshPolicy.AFTER_STOP_WORK_MS), 700_000L))
     }
 
     @Test
-    fun twoThousandMessagesAreEnough() {
-        assertTrue(RefreshPolicy.wantsAfterStop(usage(handled = 2000), 700_000L))
+    fun enoughMessagesAreEnough() {
+        assertTrue(RefreshPolicy.wantsAfterStop(usage(handled = RefreshPolicy.AFTER_STOP_HANDLED.toInt()), 700_000L))
     }
 
     @Test
     fun littleActivityIsNotEnough() {
-        assertFalse(RefreshPolicy.wantsAfterStop(usage(work = 3_599_999L, handled = 1999), 700_000L))
+        assertFalse(RefreshPolicy.wantsAfterStop(usage(work = RefreshPolicy.AFTER_STOP_WORK_MS - 1, handled = (RefreshPolicy.AFTER_STOP_HANDLED - 1).toInt()), 700_000L))
     }
 
     @Test
