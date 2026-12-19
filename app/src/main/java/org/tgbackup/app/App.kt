@@ -65,6 +65,7 @@ class App : Application() {
         if (store.migratedFromLegacy) {
             log.info("ההגדרות יובאו מהגרסה הקודמת. יש להתחבר מחדש לכל חשבון (פעם אחת).")
         }
+        accounts.startMaintenance(scope, isBusy = { jobs.accountInUse(it) })
 
         // Keep one TDLib client per configured account.
         scope.launch {

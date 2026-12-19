@@ -32,6 +32,16 @@ class RefreshTest {
     }
 
     @Test
+    fun caughtUpNeedsFiveThousand() {
+        val now = 100_000_000L
+        assertFalse(RefreshPolicy.caughtUpDue(listOf(usage(handled = 4_999)), now, 0L))
+        assertTrue(RefreshPolicy.caughtUpDue(listOf(usage(handled = 5_000)), now, 0L))
+        val u = listOf(usage(handled = 5_000))
+        assertFalse(RefreshPolicy.caughtUpDue(u, now, now - 1_799_999L))
+        assertTrue(RefreshPolicy.caughtUpDue(u, now, now - 1_800_000L))
+    }
+
+    @Test
     fun notFreshAfterTenMinutes() {
         assertFalse(RefreshPolicy.notFresh(usage(created = 0L), 599_999L))
         assertTrue(RefreshPolicy.notFresh(usage(created = 0L), 600_000L))

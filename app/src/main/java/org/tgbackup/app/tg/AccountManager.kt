@@ -3,6 +3,7 @@ package org.tgbackup.app.tg
 import io.sentry.SentryLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -21,6 +22,8 @@ import org.tgbackup.app.data.Account
 import org.tgbackup.app.engine.LogBus
 import org.tgbackup.app.engine.SentryOnce
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Keeps exactly one live [AccountClient] per configured account. */
 class AccountManager(private val rootDir: File, private val log: LogBus, private val memory: () -> String = { "" }) {
@@ -191,13 +194,14 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         wants: (AccountUsage, Long) -> Boolean, onStep: (String) -> Unit, k: Int, n: Int,
     ): RefreshResult {
         var result = RefreshResult.Failed
+        val facts = RefreshFacts(id, _clients.value[id]?.account?.isBot ?: false)
         try {
             // The caller holds [mutex].
             result = if (isBusy(id)) {
                 log.info("[${_clients.value[id]?.tag ?: id}] 🔄 דילוג על רענון — משימה התחילה להשתמש בחשבון")
                 RefreshResult.Skipped
             } else {
-                refreshLocked(id, reason, wants, onStep, k, n)
+                refreshLocked(id, reason, wants, onStep, k, n, facts)
             }
         } catch (e: CancellationException) {
             throw e
@@ -206,6 +210,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             result = RefreshResult.Failed
         } finally {
             gate.finish(id, result)
+            runCatching { facts.resetEvent?.let { RefreshReport.sendDbReset(it, facts) } }
+            runCatching { RefreshReport.send(result, reason, facts) }
         }
         return result
     }
@@ -216,6 +222,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
      */
     private suspend fun refreshLocked(
         id: String, reason: String, wants: (AccountUsage, Long) -> Boolean, onStep: (String) -> Unit, k: Int, n: Int,
+        facts: RefreshFacts,
     ): RefreshResult {
         val now = System.currentTimeMillis()
         val old = _clients.value[id]
@@ -226,7 +233,11 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         }
         if (!wants(old.usage, now)) return RefreshResult.Skipped
 
-        log.info("[${old.tag}] 🔄 רענון — סיבה: $reason | ${old.usage.describe(now)} | זיכרון לפני: ${memory()}")
+        val memBefore = memory()
+        facts.memoryBefore = memBefore
+        facts.workHours = String.format(java.util.Locale.ROOT, "%.2f", old.usage.workMs / 3_600_000.0)
+        facts.handled = old.usage.handled
+        log.info("[${old.tag}] 🔄 רענון — סיבה: $reason | ${old.usage.describe(now)} | זיכרון לפני: $memBefore")
         old.setRefreshStep("סוגר")
         safeStep { onStep("🔄 רענון: סוגר את ${old.tag} ($k/$n)") }
         if (!old.closeForRefresh(CLOSE_WAIT_MS, onWaiting = { safeStep { onStep("🔄 רענון: ממתין לסגירת ${old.tag}") } })) {
@@ -243,15 +254,107 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             return RefreshResult.Skipped
         }
 
+        // The old instance is really Closed and no new one exists yet: the only moment the message db may be reset.
+        val backup = maybeResetDb(old, id, onStep, facts)
+
+        val (fresh, openFail) = reopen(old, id, onStep)
+        if (fresh == null) return openFail
+        log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
+
+        if (awaitReadyFor(fresh, onStep)) return finishReady(fresh, id, onStep, facts, now)
+        if (backup == null) {
+            log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק'")
+            return RefreshResult.Failed
+        }
+
+        // Not Ready after a db reset: close the new instance, put the old db back and open again.
+        log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק' אחרי איפוס — מחזיר את מסד ההודעות מהגיבוי")
+        fresh.setRefreshStep("סוגר")
+        if (!fresh.closeForRefresh(CLOSE_WAIT_MS)) {
+            fresh.setRefreshStep(null)
+            reportStuck(fresh.tag, id)
+            return RefreshResult.Stuck
+        }
+        fresh.setRefreshStep(null)
+        // Nothing is open on the directory now (a real Closed), so the files can be moved back.
+        val restored = try {
+            DbReset.restore(dirFor(id), backup)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+        facts.dbReset = "rolled_back"
+        facts.resetEvent = "rolled_back"
+        if (restored) log.warn("[${old.tag}] 🔄 מסד ההודעות הוחזר מהגיבוי")
+        else log.error("[${old.tag}] 🔄 החזרת מסד ההודעות מהגיבוי לא הושלמה — מה שנשאר נמצא ב-${backup.absolutePath}")
+        if (shuttingDown) {
+            _clients.value = _clients.value - id
+            log.info("[${old.tag}] 🔄 התוכנה נסגרת — לא נפתח מופע חדש")
+            return RefreshResult.Skipped
+        }
+        val (again, againFail) = reopen(old, id, onStep)
+        if (again == null) return againFail
+        if (awaitReadyFor(again, onStep)) return finishReady(again, id, onStep, facts, now)
+        log.warn("[${again.tag}] 🔄 לא חזר ל-Ready תוך 5 דק' גם אחרי החזרת המסד")
+        return RefreshResult.Failed
+    }
+
+    /**
+     * Resets [old]'s message db when [DbReset.shouldReset] says so (a user account whose db.sqlite is big, at most once
+     * per [DbReset.MIN_GAP_MS] in the whole app). Called only after [old] reported a real Closed and before a new
+     * instance is created. Moves db.sqlite(+wal/shm) to a backup folder and empties files/; td.binlog is never touched.
+     * Returns the backup folder, or null when nothing was reset.
+     */
+    private fun maybeResetDb(old: AccountClient, id: String, onStep: (String) -> Unit, facts: RefreshFacts): File? {
+        val dir = dirFor(id)
+        return try {
+            val dbBytes = File(dir, "db/db.sqlite").length() // measured before anything moves
+            facts.dbSizeMbBefore = dbBytes / MB
+            val at = System.currentTimeMillis()
+            if (!DbReset.shouldReset(old.account.isBot, dbBytes, DbReset.readLast(rootDir), at)) return null
+            safeStep { onStep("🔄 רענון: מאפס את מסד ההודעות של ${old.tag}") }
+            val backup = DbReset.backup(dir, at)
+            if (backup == null) {
+                facts.resetEvent = "skipped_rename_failed"
+                log.warn("[${old.tag}] 🔄 איפוס מסד ההודעות בוטל — העברת הקבצים לגיבוי נכשלה (הכל הוחזר למקומו)")
+                return null
+            }
+            facts.dbReset = "true"
+            facts.resetEvent = "ok"
+            try {
+                DbReset.writeLast(rootDir, at)
+            } catch (e: Exception) {
+                log.warn("[${old.tag}] 🔄 שמירת זמן האיפוס נכשלה: ${e.message ?: e::class.simpleName}")
+            }
+            try {
+                DbReset.emptyFiles(dir)
+            } catch (e: Exception) {
+                log.warn("[${old.tag}] 🔄 ריקון תיקיית הקבצים נכשל: ${e.message ?: e::class.simpleName}")
+            }
+            log.info("[${old.tag}] 🔄 מסד ההודעות אופס (${dbBytes / MB} MB) — גיבוי ב-${backup.absolutePath}, יימחק אחרי 24 שעות")
+            backup
+        } catch (e: Exception) {
+            log.warn("[${old.tag}] 🔄 איפוס מסד ההודעות נכשל: ${e.message ?: e::class.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * Creates and starts a new instance for [id] (the caller made sure nothing is open on its directory) and puts it in
+     * the map. On failure returns (null, result): Stuck when a half-made instance did not close (it stays in the map so
+     * nothing opens another), otherwise Failed with the account dropped.
+     */
+    private suspend fun reopen(old: AccountClient, id: String, onStep: (String) -> Unit): Pair<AccountClient?, RefreshResult> {
         var created: AccountClient? = null
-        val fresh = try {
+        return try {
             AccountClient(old.account, dirFor(id), log, old.chatCacheSnapshot()).also {
                 created = it
                 it.setRefreshStep("פותח מחדש")
                 safeStep { onStep("🔄 רענון: פותח מחדש את ${old.tag}") }
                 it.start()
                 _clients.value = _clients.value + (id to it)
-            }
+            } to RefreshResult.Done
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -262,28 +365,150 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
                 half.setRefreshStep(null)
                 _clients.value = _clients.value + (id to half)
                 reportStuck(old.tag, id)
-                return RefreshResult.Stuck
+                return null to RefreshResult.Stuck
             }
             // Nothing is open on the directory any more, so dropping the account is safe.
             _clients.value = _clients.value - id
             log.error("[${old.tag}] 🔄 פתיחה מחדש נכשלה — החשבון יחזור אחרי הפעלה מחדש של התוכנה או שינוי בהגדרות החשבון")
-            return RefreshResult.Failed
+            null to RefreshResult.Failed
         }
-        log.info("[${fresh.tag}] 🔄 נסגר אחרי $closedSec שנ', נפתח מחדש")
+    }
 
+    private suspend fun awaitReadyFor(fresh: AccountClient, onStep: (String) -> Unit): Boolean {
         fresh.setRefreshStep("ממתין לחיבור")
         safeStep { onStep("🔄 רענון: ממתין לחיבור ${fresh.tag}") }
-        val ready = try {
-            withTimeoutOrNull(300_000) { fresh.awaitReady() } != null
+        return try {
+            withTimeoutOrNull(READY_WAIT_MS) { fresh.awaitReady() } != null
         } finally {
             fresh.setRefreshStep(null)
         }
-        return if (ready) {
-            log.success("[${fresh.tag}] 🔄 רענון הושלם ב-${(System.currentTimeMillis() - now) / 1000} שנ' (Ready)")
-            RefreshResult.Done
-        } else {
-            log.warn("[${fresh.tag}] 🔄 לא חזר ל-Ready תוך 5 דק'")
-            RefreshResult.Failed
+    }
+
+    /** After Ready: cleans storage when the instance is quiet (a failure never changes the result) and returns Done. */
+    private suspend fun finishReady(
+        fresh: AccountClient, id: String, onStep: (String) -> Unit, facts: RefreshFacts, startedAt: Long,
+    ): RefreshResult {
+        facts.memoryAfterOpen = memory()
+        // A new instance: the cleaning age counts from now, unless the cleaning below succeeds.
+        lastOptimizeAt.remove(id)
+        if (fresh.isQuiet()) {
+            safeStep { onStep("🔄 רענון: מנקה אחסון (${fresh.tag})") }
+            cleanStorage(fresh, id, System.currentTimeMillis())?.let {
+                facts.optimizeDeletedFiles = it.first
+                facts.optimizeDeletedMb = it.second
+            }
+        }
+        log.success("[${fresh.tag}] 🔄 רענון הושלם ב-${(System.currentTimeMillis() - startedAt) / 1000} שנ' (Ready)")
+        return RefreshResult.Done
+    }
+
+    /**
+     * Runs [AccountClient.optimizeStorage] (up to 2 minutes). Returns (deleted files, deleted MB) or null on a failure,
+     * which is only logged. The caller holds [mutex] and checked that [c] is quiet and no job uses it.
+     */
+    private suspend fun cleanStorage(c: AccountClient, id: String, at: Long): Pair<Int, Long>? {
+        return try {
+            val r = withTimeoutOrNull(OPTIMIZE_WAIT_MS) { c.optimizeStorage() }
+            when {
+                r == null -> {
+                    log.warn("[${c.tag}] 🧹 ניקוי אחסון לא הסתיים תוך 2 דק'")
+                    null
+                }
+                r.isFailure -> {
+                    log.warn("[${c.tag}] 🧹 ניקוי אחסון נכשל: ${r.exceptionOrNull()?.message}")
+                    null
+                }
+                else -> {
+                    val st = r.getOrThrow()
+                    lastOptimizeAt[id] = at
+                    log.info("[${c.tag}] 🧹 ניקוי אחסון — נמחקו ${st.count} קבצים (${st.size / MB} MB)")
+                    st.count to st.size / MB
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("[${c.tag}] 🧹 ניקוי אחסון נכשל: ${e.message ?: e::class.simpleName}")
+            null
+        }
+    }
+
+    // ── Daily maintenance of idle accounts ──
+
+    /** When each account's storage was last cleaned (in memory; a missing entry counts from the instance's creation). */
+    private val lastOptimizeAt = ConcurrentHashMap<String, Long>()
+
+    /** Idle refreshes begun by [maintenanceTick] (for tests). */
+    internal val idleRefreshStarts = AtomicInteger()
+
+    /**
+     * Every [IdleRefresh.TICK_MS] (first after [IdleRefresh.FIRST_MS]): refreshes an idle account whose instance is 24
+     * hours old, otherwise cleans its storage once a day, and deletes db-reset backups older than 24 hours.
+     * [isBusy] is JobManager's "a job (or an export) uses this account".
+     */
+    fun startMaintenance(
+        scope: CoroutineScope,
+        isBusy: (String) -> Boolean,
+        now: () -> Long = System::currentTimeMillis,
+    ): Job = scope.launch {
+        delay(IdleRefresh.FIRST_MS)
+        while (isActive) {
+            try {
+                maintenanceTick(isBusy, now())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("🔧 תחזוקה נכשלה: ${e.message ?: e::class.simpleName}")
+            }
+            delay(IdleRefresh.TICK_MS)
+        }
+    }
+
+    /** One maintenance round. [ids] is for tests only. Never throws except a cancellation. */
+    internal suspend fun maintenanceTick(
+        isBusy: (String) -> Boolean,
+        now: Long,
+        ids: Collection<String> = _clients.value.keys.toList(),
+    ) {
+        if (shuttingDown) return
+        for (id in ids) {
+            try {
+                maintainOne(id, isBusy, now)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("[${_clients.value[id]?.tag ?: id}] 🔧 תחזוקה נכשלה: ${e.message ?: e::class.simpleName}")
+            }
+        }
+        try {
+            File(rootDir, "tdlib").listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                val n = DbReset.purgeOldBackups(dir, now)
+                if (n > 0) log.info("[${_clients.value[dir.name]?.tag ?: dir.name}] 🔧 נמחקו $n גיבויים ישנים של מסד ההודעות")
+            }
+        } catch (e: Exception) {
+            log.warn("🔧 מחיקת גיבויים ישנים נכשלה: ${e.message ?: e::class.simpleName}")
+        }
+    }
+
+    private suspend fun maintainOne(id: String, isBusy: (String) -> Boolean, now: Long) {
+        if (gate.inProgress(id) || gate.isStuck(id) || isBusy(id)) return
+        val c = _clients.value[id] ?: return
+        if (!c.isReady) return
+        if (now - c.usage.createdAt >= IdleRefresh.AGE_MS) {
+            if (beginRefresh(listOf(id)).isEmpty()) return
+            idleRefreshStarts.incrementAndGet()
+            runRefresh(listOf(id), "חשבון פנוי 24 שעות", isBusy, RefreshPolicy::notFresh)
+            return
+        }
+        val last = lastOptimizeAt[id] ?: c.usage.createdAt
+        if (now - last < StorageClean.GAP_MS) return
+        mutex.withLock {
+            // Checked again under the mutex: no refresh, sync, logout or purge can replace the instance meanwhile.
+            val cur = _clients.value[id]
+            if (cur !== c || !cur.isReady || gate.inProgress(id) || gate.isStuck(id) || isBusy(id) || !cur.isQuiet()) {
+                return@withLock
+            }
+            cleanStorage(cur, id, now)
         }
     }
 
@@ -294,5 +519,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     private companion object {
         const val CLOSE_WAIT_MS = 600_000L
+        const val READY_WAIT_MS = 300_000L
+        const val OPTIMIZE_WAIT_MS = 120_000L
+        const val MB = 1_048_576L
     }
 }

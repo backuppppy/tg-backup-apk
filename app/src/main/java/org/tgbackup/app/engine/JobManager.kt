@@ -25,6 +25,7 @@ import org.tgbackup.app.tg.AccountUsage
 import org.tgbackup.app.tg.RefreshPolicy
 import org.tgbackup.app.tg.RefreshResult
 import org.tgbackup.app.tg.notFresh
+import org.tgbackup.app.tg.caughtUpDue
 import org.tgbackup.app.tg.periodicDue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Job as CoJob
@@ -128,6 +129,12 @@ class JobManager(
         store.config.value.jobs.any { (isRunning(it.id) || live.containsValue(it.id)) && id in it.accountIds }
     }
 
+    /**
+     * True when [id] is used by a job or an export. Takes only [clockLock] and the export state, never the account
+     * manager's mutex, so the maintenance loop can call it from inside that mutex.
+     */
+    fun accountInUse(id: String): Boolean = isAccountBusy(id) || exports().running.value?.accountId == id
+
     /** Opens a refresh for each account that can have one; returns those. A test replaces it. */
     internal var beginAccounts: (List<String>) -> List<String> = { accounts.beginRefresh(it) }
 
@@ -147,6 +154,9 @@ class JobManager(
 
     /** Per job: when its last periodic refresh was tried (or given up); in memory only. */
     internal val periodicAttemptAt = ConcurrentHashMap<String, Long>()
+
+    /** Per job: why it is in [refreshWanted]; [PERIODIC_REASON] when absent. */
+    internal val refreshReason = ConcurrentHashMap<String, String>()
 
     /** Per job: since when it is in [refreshWanted] without its safe point having come. */
     private val wantedSince = ConcurrentHashMap<String, Long>()
@@ -249,6 +259,7 @@ class JobManager(
             if (now - since >= WANTED_GIVE_UP_MS) {
                 refreshWanted.remove(jobId)
                 wantedSince.remove(jobId)
+                refreshReason.remove(jobId)
                 periodicAttemptAt[jobId] = now
                 log.warn("[$label] 🔄 רענון בוטל — לא נמצאה נקודה בטוחה תוך שעתיים; ינסה שוב בעוד 30 דק'")
             }
@@ -257,10 +268,18 @@ class JobManager(
         // One of its accounts is in a refresh (e.g. after another job's stop): its usage is about to start over.
         if (ids != null && ids.any { accounts.gate.inProgress(it) }) return false
         val counted = if (ids == null) usages else usages.filterIndexed { i, _ -> !accounts.gate.isStuck(ids[i]) }
-        if (!RefreshPolicy.periodicDue(counted, now, periodicAttemptAt[jobId] ?: 0)) return false
+        val lastAttempt = periodicAttemptAt[jobId] ?: 0
+        val reason = when {
+            RefreshPolicy.periodicDue(counted, now, lastAttempt) -> PERIODIC_REASON
+            // The phase without the "waiting for the safe point" suffix (a flagged job never gets here).
+            _statuses.value[jobId]?.phase?.startsWith(CAUGHT_UP_PHASE) == true &&
+                RefreshPolicy.caughtUpDue(counted, now, lastAttempt) -> CAUGHT_UP_REASON
+            else -> return false
+        }
         wantedSince[jobId] = now
+        refreshReason[jobId] = reason
         refreshWanted.add(jobId)
-        log.info("[$label] 🔄 רענון נדרש — סיבה: $PERIODIC_REASON | חשבונות: ${tags.joinToString()}")
+        log.info("[$label] 🔄 רענון נדרש — סיבה: $reason | חשבונות: ${tags.joinToString()}")
         return true
     }
 
@@ -268,6 +287,7 @@ class JobManager(
     private fun clearRefreshWanted(jobId: String) {
         refreshWanted.remove(jobId)
         wantedSince.remove(jobId)
+        refreshReason.remove(jobId)
         resumeSince.remove(jobId)
     }
 
@@ -278,6 +298,7 @@ class JobManager(
      */
     internal suspend fun refreshAtSafePoint(jobId: String, label: String, accountIds: List<String>, memory: RunMemory? = null) {
         val t0 = wallClock()
+        val reason = refreshReason[jobId] ?: PERIODIC_REASON
         // From here on the safe point came: the flag and the give-up timer are done with, and the clock's check does
         // not flag the job again during the refresh (its accounts still have their old usage).
         refreshWanted.remove(jobId)
@@ -287,11 +308,12 @@ class JobManager(
         var anyDone = false
         try {
             val begun = synchronized(clockLock) { beginAccounts(accountIds) }
-            if (begun.isNotEmpty()) anyDone = refreshPeriodic(jobId, begun, PERIODIC_REASON).values.any { it == RefreshResult.Done }
+            if (begun.isNotEmpty()) anyDone = refreshPeriodic(jobId, begun, reason).values.any { it == RefreshResult.Done }
         } finally {
             periodicAttemptAt[jobId] = wallClock()
             refreshWanted.remove(jobId)
             wantedSince.remove(jobId)
+            refreshReason.remove(jobId)
         }
         // A stop or a delete during the refresh: the run ends without "going on".
         currentCoroutineContext().ensureActive()
@@ -830,6 +852,8 @@ private const val ALL_STUCK_WAIT_MS = 600_000L
 
 /** The reason of a running job's refresh, in the log and in AccountManager.runRefresh. */
 private const val PERIODIC_REASON = "12 שעות עבודה"
+private const val CAUGHT_UP_REASON = "מעודכן אחרי 5,000 הודעות"
+private const val CAUGHT_UP_PHASE = "מעודכן"
 
 /** Added to the card's phase while a refresh waits for the job's safe point. */
 private const val WANTED_SUFFIX = " · 🔄 רענון ממתין לנקודה בטוחה"

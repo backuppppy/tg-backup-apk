@@ -141,4 +141,33 @@ class AccountManagerRefreshTest {
         }
         assertFalse(m.mutex.isLocked, "the cancelled caller never took the mutex")
     }
+
+    @Test
+    fun maintenanceSkipsBusyAccounts() = runBlocking {
+        val m = manager()
+        // A busy account and an unknown one: no idle refresh is begun.
+        m.maintenanceTick(isBusy = { true }, now = 100_000_000L, ids = listOf("a"))
+        m.maintenanceTick(isBusy = { false }, now = 100_000_000L, ids = listOf("zz"))
+        assertEquals(0, m.idleRefreshStarts.get())
+        assertFalse(m.gate.inProgress("a"))
+        assertFalse(m.gate.inProgress("zz"))
+    }
+
+    @Test
+    fun maintenanceSurvivesAnError() = runBlocking {
+        val root: File = Files.createTempDirectory("refresh").toFile()
+        val m = manager(root)
+        val old = File(root, "tdlib/a/db-reset-1000").apply { mkdirs() }
+        val asked = mutableListOf<String>()
+        withTimeout(5_000) {
+            m.maintenanceTick(
+                isBusy = { asked.add(it); if (it == "a") error("boom") else true },
+                now = 1000 + DbReset.BACKUP_KEEP_MS + 1,
+                ids = listOf("a", "b"),
+            )
+        }
+        assertEquals(listOf("a", "b"), asked, "an error on one account does not stop the round")
+        assertFalse(old.exists(), "old backups are purged at the end of the round")
+        assertEquals(0, m.idleRefreshStarts.get())
+    }
 }

@@ -21,6 +21,7 @@ import dev.g000sha256.tdl.dto.ChatListMain
 import dev.g000sha256.tdl.dto.File as TdFile
 import dev.g000sha256.tdl.dto.InputMessageContent
 import dev.g000sha256.tdl.dto.Message
+import dev.g000sha256.tdl.dto.StorageStatistics
 import dev.g000sha256.tdl.dto.UpdateAuthorizationState
 import dev.g000sha256.tdl.dto.UpdateConnectionState
 import dev.g000sha256.tdl.dto.UpdateChatHasProtectedContent
@@ -644,6 +645,27 @@ class AccountClient(
 
     suspend fun deleteLocal(fileId: Int) {
         client.deleteFile(fileId)
+    }
+
+    /**
+     * Asks TDLib to delete cached files nobody used for [StorageClean.TTL_S] (files used in the last
+     * [StorageClean.IMMUNITY_S] are kept). Returns the statistics of what was deleted. Call only when [isQuiet] and
+     * no job uses the account.
+     */
+    suspend fun optimizeStorage(): Result<StorageStatistics> {
+        val r = client.optimizeStorage(
+            Long.MAX_VALUE, // size
+            StorageClean.TTL_S, // ttl = 86_400
+            Int.MAX_VALUE, // count
+            StorageClean.IMMUNITY_S, // immunityDelay = 7_200
+            emptyArray(), // fileTypes
+            LongArray(0), // chatIds
+            LongArray(0), // excludeChatIds
+            true, // returnDeletedFileStatistics
+            0, // chatLimit
+        )
+        return r.getOrNull()?.let { Result.success(it) }
+            ?: Result.failure(RuntimeException(r.errorText() ?: "optimizeStorage: no result"))
     }
 
     companion object {

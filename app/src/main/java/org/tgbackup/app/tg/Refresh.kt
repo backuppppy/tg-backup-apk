@@ -11,6 +11,7 @@ object RefreshPolicy {
     const val PERIODIC_WORK_MS = 43_200_000L
     const val PERIODIC_HANDLED = 1_000L
     const val PERIODIC_BACKOFF_MS = 1_800_000L
+    const val CAUGHT_UP_HANDLED = 5_000L
 
     fun wantsAfterStop(u: AccountUsage, now: Long): Boolean =
         now - u.createdAt >= MIN_AGE_MS && (u.workMs >= AFTER_STOP_WORK_MS || u.handled >= AFTER_STOP_HANDLED)
@@ -20,6 +21,11 @@ object RefreshPolicy {
 fun RefreshPolicy.periodicDue(usages: List<AccountUsage>, now: Long, lastAttemptAt: Long): Boolean =
     (lastAttemptAt == 0L || now - lastAttemptAt >= PERIODIC_BACKOFF_MS) &&
         usages.any { it.workMs >= PERIODIC_WORK_MS && it.handled >= PERIODIC_HANDLED }
+
+/** True when a caught-up job's account handled [RefreshPolicy.CAUGHT_UP_HANDLED] messages, and the last attempt is old enough. */
+fun RefreshPolicy.caughtUpDue(usages: List<AccountUsage>, now: Long, lastAttemptAt: Long): Boolean =
+    (lastAttemptAt == 0L || now - lastAttemptAt >= PERIODIC_BACKOFF_MS) &&
+        usages.any { it.handled >= CAUGHT_UP_HANDLED }
 
 fun RefreshPolicy.notFresh(u: AccountUsage, now: Long): Boolean = now - u.createdAt >= MIN_AGE_MS
 
