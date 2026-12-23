@@ -107,5 +107,13 @@ class CacheControlTest {
         assertEquals(0, s.total)
         assertEquals(7L, s.finishedAt)
         assertEquals(s, m.cacheClean.value)
+        assertEquals("אין מה למחוק — אין קבצי מדיה באף חשבון", cleanProgressText(s))
+    }
+
+    @Test
+    fun onlyAnAccountWithMediaIsWorthACleaning() {
+        assertFalse(CacheClean.worthCleaning(0))
+        assertFalse(CacheClean.worthCleaning(1_048_575))
+        assertTrue(CacheClean.worthCleaning(1_048_576))
     }
 }

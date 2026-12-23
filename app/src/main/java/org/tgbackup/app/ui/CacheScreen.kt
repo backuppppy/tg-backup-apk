@@ -40,6 +40,7 @@ import kotlinx.coroutines.withContext
 import org.tgbackup.app.App
 import org.tgbackup.app.tg.AccountCache
 import org.tgbackup.app.tg.CacheCleanAccount
+import org.tgbackup.app.tg.CacheClean
 import org.tgbackup.app.tg.CacheCleanState
 import org.tgbackup.app.tg.CacheLimit
 import org.tgbackup.app.tg.CacheReport
@@ -82,6 +83,7 @@ internal fun limitFieldOf(savedMb: Long): Pair<String, Boolean> {
 /** "נקה מטמון עכשיו" as it goes and at its end, in this screen's units; "" before any clean (as the engine's cleanProgressText). */
 internal fun cleanText(s: CacheCleanState): String = when {
     s.running -> "מנקה${s.current?.let { " את $it" } ?: ""} (${minOf(s.done + 1, s.total)}/${s.total}) — נמחקו עד עכשיו ${sizeText(s.freedBytes)} (${s.files} קבצים)"
+    s.finishedAt > 0 && s.total == 0 -> "אין מה למחוק — אין קבצי מדיה באף חשבון"
     s.finishedAt > 0 -> "הניקוי הסתיים — נמחקו ${sizeText(s.freedBytes)} (${s.files} קבצים) מ-${s.accounts.count { it.freedBytes > 0 }} חשבונות"
     else -> ""
 }
@@ -146,7 +148,12 @@ fun CacheScreen(onClose: () -> Unit) {
                     )
                     Text("כמה כל חשבון תופס עכשיו", style = MaterialTheme.typography.titleMedium)
                     for (a in r.accounts) Text(accountLine(a, shownLimit), style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = { confirmClean = true }, enabled = !clean.running) { Text("נקה מטמון עכשיו") }
+                    // The button is for media to delete: with none, it is off and says so.
+                    val cleanable = r.accounts.count { CacheClean.worthCleaning(it.mediaBytes) }
+                    OutlinedButton(onClick = { confirmClean = true }, enabled = !clean.running && cleanable > 0) { Text("נקה מטמון עכשיו") }
+                    if (cleanable == 0 && !clean.running) {
+                        Text("אין מה למחוק — אין קבצי מדיה באף חשבון", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 val progress = cleanText(clean)
                 if (progress.isNotEmpty()) {
@@ -200,7 +207,7 @@ fun CacheScreen(onClose: () -> Unit) {
             title = { Text("ניקוי מטמון") },
             text = {
                 Text(
-                    "יימחקו קבצי המדיה של כל החשבונות (עד ${sizeText(report?.mediaBytes ?: 0)}). המשימות ממשיכות לרוץ, " +
+                    "יימחקו קבצי המדיה של ${report?.accounts?.count { CacheClean.worthCleaning(it.mediaBytes) } ?: 0} חשבונות שיש בהם מדיה (עד ${sizeText(report?.mediaBytes ?: 0)}). המשימות ממשיכות לרוץ, " +
                         "וקבצים שנגעו בהם בשעתיים האחרונות נשארים. מסד ההודעות וההתחברות לא נמחקים.",
                 )
             },

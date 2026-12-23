@@ -61,6 +61,7 @@ class CacheScreenTest {
     @Test
     fun theCleanReadsAsItGoesAndAtTheEnd() {
         assertEquals("", cleanText(CacheCleanState()))
+        assertEquals("אין מה למחוק — אין קבצי מדיה באף חשבון", cleanText(CacheCleanState(finishedAt = 5)))
         assertEquals(
             "מנקה את שני (3/19) — נמחקו עד עכשיו 300MB (40 קבצים)",
             cleanText(CacheCleanState(running = true, done = 2, total = 19, current = "שני", files = 40, freedBytes = 300_000_000)),

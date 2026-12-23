@@ -87,9 +87,17 @@ data class CacheCleanState(
     val finishedAt: Long = 0,
 )
 
+/** "נקה מטמון עכשיו" cleans only an account with media to delete: under a MB (shown as 0MB) is nothing. */
+object CacheClean {
+    const val MIN_BYTES = 1_048_576L
+
+    fun worthCleaning(mediaBytes: Long): Boolean = mediaBytes >= MIN_BYTES
+}
+
 /** The progress line: "מנקה את X (3/19) — נמחקו עד עכשיו 1.2GB", and at the end "הניקוי הסתיים — נמחקו …". */
 fun cleanProgressText(s: CacheCleanState): String = when {
     s.running -> "מנקה${s.current?.let { " את $it" } ?: ""} (${minOf(s.done + 1, s.total)}/${s.total}) — נמחקו עד עכשיו ${formatBytes(s.freedBytes)} (${s.files} קבצים)"
+    s.finishedAt > 0 && s.total == 0 -> "אין מה למחוק — אין קבצי מדיה באף חשבון"
     s.finishedAt > 0 -> "הניקוי הסתיים — נמחקו ${formatBytes(s.freedBytes)} (${s.files} קבצים) מ-${s.accounts.count { it.freedBytes > 0 }} חשבונות"
     else -> ""
 }

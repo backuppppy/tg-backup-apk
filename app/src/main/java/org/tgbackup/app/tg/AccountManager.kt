@@ -546,16 +546,30 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     /**
      * "נקה מטמון עכשיו": deletes every account's media (files used in the last 2 hours stay, so a running job keeps its
-     * file). The message db and td.binlog stay. An account in a refresh, stuck, or not connected is skipped. Reports
-     * itself in [cacheClean] after each account (TDLib deletes an account's files in one call and tells nothing
-     * meanwhile). A second call while one runs does nothing. Returns the final state.
+     * file). The message db and td.binlog stay. Only accounts with media to delete (at least [CacheClean.MIN_BYTES] in
+     * `files/`) are cleaned: with none, it ends at once and says so. An account in a refresh, stuck, or not connected is
+     * skipped. Reports itself in [cacheClean] after each account (TDLib deletes an account's files in one call and tells
+     * nothing meanwhile). A second call while one runs does nothing. Returns the final state.
      */
     suspend fun cleanCacheNow(now: () -> Long = System::currentTimeMillis): CacheCleanState {
-        val ids = _clients.value.keys.toList()
         synchronized(_cacheClean) {
             if (_cacheClean.value.running) return _cacheClean.value
-            _cacheClean.value = CacheCleanState(running = true, total = ids.size, startedAt = now())
+            _cacheClean.value = CacheCleanState(running = true, startedAt = now())
         }
+        // An account with no media is not asked to delete: TDLib would only find nothing.
+        val ids = try {
+            _clients.value.keys.filter { CacheClean.worthCleaning(CacheMeasure.media(dirFor(it))) }
+        } catch (e: Throwable) {
+            _cacheClean.value = CacheCleanState(finishedAt = now())
+            throw e
+        }
+        if (ids.isEmpty()) {
+            val s = CacheCleanState(finishedAt = now())
+            _cacheClean.value = s
+            log.info("🧹 ניקוי מטמון לפי בקשה — אין מה למחוק (אין קבצי מדיה באף חשבון)")
+            return s
+        }
+        _cacheClean.value = _cacheClean.value.copy(total = ids.size)
         try {
             for (id in ids) {
                 val c = _clients.value[id]
