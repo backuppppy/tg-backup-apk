@@ -35,14 +35,44 @@ class MaintenanceTest {
     }
 
     @Test
-    fun oneResetPerEightHoursSurvivesRestart() {
-        val root = tmp()
-        assertEquals(0L, DbReset.readLast(root))
-        DbReset.writeLast(root, 5_000_000L)
-        assertEquals(5_000_000L, DbReset.readLast(root))
-        val last = DbReset.readLast(root)
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS - 1, 0))
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.MIN_GAP_MS, 0))
+    fun oneResetPerAccountPerDaySurvivesRestart() {
+        assertEquals(86_400_000L, DbReset.ACCOUNT_GAP_MS)
+        val a = account()
+        assertEquals(0L, DbReset.readLast(a))
+        DbReset.writeLast(a, 5_000_000L)
+        assertTrue(File(a, "db-reset-last.txt").isFile)
+        assertEquals(5_000_000L, DbReset.readLast(a))
+        val last = DbReset.readLast(a)
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.ACCOUNT_GAP_MS - 1, 0))
+        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.ACCOUNT_GAP_MS, 0))
+    }
+
+    @Test
+    fun eachAccountCountsItsOwnResets() {
+        val a = account()
+        val b = account()
+        val t = 1_000_000_000_000L
+        DbReset.writeLast(a, t)
+        assertEquals(0L, DbReset.readLast(b))
+        // Right after a's reset, b may be reset: the gap is no longer one for the whole app.
+        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, DbReset.readLast(b), t + 1, 0))
+        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, DbReset.readLast(a), t + 1, 0))
+    }
+
+    @Test
+    fun aBackupFolderCountsAsTheLastReset() {
+        // A reset made before 0.3.8 (or whose stamp write failed) left only its backup folder.
+        val a = account()
+        assertNotNull(DbReset.backup(a, 7_000_000L))
+        assertEquals(7_000_000L, DbReset.readLast(a))
+        // The newer of the two wins, and the stamp file is never taken for a backup folder.
+        DbReset.writeLast(a, 6_000_000L)
+        assertEquals(7_000_000L, DbReset.readLast(a))
+        DbReset.writeLast(a, 9_000_000L)
+        assertEquals(9_000_000L, DbReset.readLast(a))
+        assertEquals(1, DbReset.purgeOldBackups(a, 7_000_000L + DbReset.BACKUP_KEEP_MS + 1))
+        assertTrue(File(a, "db-reset-last.txt").isFile)
+        assertEquals(9_000_000L, DbReset.readLast(a))
     }
 
     @Test
@@ -57,7 +87,7 @@ class MaintenanceTest {
         assertEquals(t, back)
         assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS - 1, back))
         assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS, back))
-        // The 8-hour gap still applies on its own.
+        // The account's 24-hour gap still applies on its own.
         assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, t + DbReset.ROLLED_BACK_GAP_MS, t + DbReset.ROLLED_BACK_GAP_MS, back))
         File(a, "db-reset-rolled-back.txt").writeText("junk")
         assertEquals(0L, DbReset.readRolledBack(a))
@@ -151,10 +181,9 @@ class MaintenanceTest {
 
     @Test
     fun readLastToleratesGarbage() {
-        val root = tmp()
-        File(root, "tdlib").mkdirs()
-        File(root, "tdlib/db-reset-last.txt").writeText("not a number\u0000")
-        assertEquals(0L, DbReset.readLast(root))
+        val a = account()
+        File(a, "db-reset-last.txt").writeText("not a number\u0000")
+        assertEquals(0L, DbReset.readLast(a))
     }
 
     private val sqlite = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")

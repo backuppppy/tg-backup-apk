@@ -826,7 +826,10 @@ class TakeoutJobRunner(
     /** A safe point: with a refresh wanted, leaves the run ([RefreshPoint]) when no account has a send in flight. */
     private fun safePoint() {
         if (!refreshWanted()) return
-        if (exitForRefresh(true, (regular + bots).all { it.isQuiet() }, true)) {
+        val all = regular + bots
+        // Kept for the give-up line: what blocked this safe point (null when it leaves).
+        memory.noteSafePoint(safePointBlock(false, all.mapNotNull { it.notQuietReason() }, 0))
+        if (exitForRefresh(true, all.all { it.isQuiet() }, true)) {
             log.info("[$tag] 🔄 נקודה בטוחה — עוצר זמנית התחלת פעולות חדשות")
             throw RefreshPoint()
         }

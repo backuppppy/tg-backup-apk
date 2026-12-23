@@ -1,5 +1,6 @@
 package org.tgbackup.app.engine
 
+import io.sentry.SentryLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -162,6 +163,9 @@ class JobManager(
     /** Per job: since when it is in [refreshWanted] without its safe point having come. */
     private val wantedSince = ConcurrentHashMap<String, Long>()
 
+    /** Per running job: its run's [RunMemory] (what its last safe point saw, for the give-up line). */
+    internal val runMemories = ConcurrentHashMap<String, RunMemory>()
+
     /** Per job: when its periodic refresh ended, until its first copy after it (one log line). */
     private val resumeSince = ConcurrentHashMap<String, Long>()
 
@@ -262,7 +266,16 @@ class JobManager(
                 wantedSince.remove(jobId)
                 refreshReason.remove(jobId)
                 periodicAttemptAt[jobId] = now
-                log.warn("[$label] 🔄 רענון בוטל — לא נמצאה נקודה בטוחה תוך שעתיים; ינסה שוב בעוד 30 דק'")
+                val m = runMemories[jobId]
+                val (kind, detail) = noSafePointDetail(since, m?.safePointAt ?: 0L, m?.safePointBlock, now)
+                log.warn("[$label] 🔄 רענון בוטל — לא נמצאה נקודה בטוחה תוך שעתיים; ינסה שוב בעוד 30 דק' — $detail")
+                // The log turns over in a few hours: Sentry keeps the reason (once per version, job and kind).
+                runCatching {
+                    SentryOnce.message("refresh-no-safe-point|$jobId|$kind", "Refresh found no safe point in 2 hours: $kind", SentryLevel.WARNING) { s ->
+                        s.setTag("job", label)
+                        s.setExtra("detail", detail)
+                    }
+                }
             }
             return false
         }
@@ -439,6 +452,7 @@ class JobManager(
         }
         // Limits, FloodWaits and hot accounts outlive each runner the loop builds (a restart, a refresh).
         val memory = RunMemory()
+        runMemories[jobId] = memory
         // Stuck accounts already logged in this run.
         val stuckWarned = HashSet<String>()
         // "All the job's accounts are stuck" already logged in this run.
@@ -544,6 +558,7 @@ class JobManager(
         } finally {
             clock.cancel()
             latestClock.cancel()
+            runMemories.remove(jobId, memory)
         }
     }
 

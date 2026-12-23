@@ -339,7 +339,16 @@ class JobRunner(
             } ?: false).also { cleanupWaitFailedAt = if (it) 0L else System.currentTimeMillis() }
         }
         // Asked again after the wait: the flag may have been dropped (given up), or the job paused, meanwhile.
-        if (exitForRefresh(refreshWanted() && !paused.value, accounts.all { it.isQuiet() }, idle)) {
+        val wanted = refreshWanted()
+        val isPaused = paused.value
+        val quiet = accounts.all { it.isQuiet() }
+        // Kept for the give-up line: what blocked this safe point (null when it leaves).
+        if (wanted) {
+            memory.noteSafePoint(
+                safePointBlock(isPaused, accounts.mapNotNull { it.notQuietReason() }, if (idle) 0 else children.count { it.isActive }),
+            )
+        }
+        if (exitForRefresh(wanted && !isPaused, quiet, idle)) {
             log.info("[$tag] 🔄 נקודה בטוחה — עוצר זמנית התחלת פעולות חדשות")
             throw RefreshPoint()
         }

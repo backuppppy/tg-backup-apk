@@ -29,3 +29,13 @@ class AccountUsage(val createdAt: Long) {
 
 /** An instance is quiet when no send is open and no abandoned (timed-out) send is still unanswered. */
 internal fun quiet(pending: Int, abandoned: Int): Boolean = pending == 0 && abandoned == 0
+
+/** [AccountClient.notQuietReason]'s text: null when quiet. */
+internal fun notQuietText(tag: String, pending: Int, abandoned: Int): String? {
+    if (quiet(pending, abandoned)) return null
+    val parts = buildList {
+        if (pending > 0) add("$pending שליחות פתוחות")
+        if (abandoned > 0) add("$abandoned שליחות שפג זמנן (3 שעות) בלי תשובה מטלגרם")
+    }
+    return "$tag: ${parts.joinToString(", ")}"
+}

@@ -65,4 +65,16 @@ class RunMemoryTest {
         memory.loadRotation(next, listOf("a", "b"))
         assertTrue(next.stateOf(0).first >= t + 10_000)
     }
+
+    @Test
+    fun theLastSafePointIsKeptWithItsBlocker() {
+        assertEquals(0L, memory.safePointAt)
+        memory.noteSafePoint("A: 1 שליחות פתוחות")
+        assertEquals(1_000_000L, memory.safePointAt)
+        assertEquals("A: 1 שליחות פתוחות", memory.safePointBlock)
+        t = 2_000_000L
+        memory.noteSafePoint(null)
+        assertEquals(2_000_000L, memory.safePointAt)
+        assertEquals(null, memory.safePointBlock)
+    }
 }

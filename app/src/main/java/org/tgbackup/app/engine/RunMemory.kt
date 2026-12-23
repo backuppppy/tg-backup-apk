@@ -17,6 +17,18 @@ class RunMemory(private val now: () -> Long = System::currentTimeMillis) {
     /** Fast mode: until when an account is stuck (a long FloodWait), by account id. */
     val stuckUntil = ConcurrentHashMap<String, Long>()
 
+    /** When a runner last reached a safe point while a refresh was wanted (0 = not in this run), and what blocked it. */
+    @Volatile var safePointAt: Long = 0
+        private set
+    @Volatile var safePointBlock: String? = null
+        private set
+
+    /** Notes a safe point reached while a refresh was wanted: [block] is what kept it from leaving, null when nothing. */
+    fun noteSafePoint(block: String?) {
+        safePointBlock = block
+        safePointAt = now()
+    }
+
     /** When a caught-up bot last probed for the newest id in full; 0 = not yet in this job's run. */
     @Volatile var lastBotProbeAt: Long = 0
 

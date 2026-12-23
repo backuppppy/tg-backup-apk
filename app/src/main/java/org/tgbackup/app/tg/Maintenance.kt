@@ -5,25 +5,41 @@ import java.io.File
 /** Pure file-level helpers for resetting the message database (db.sqlite). No TDLib here. */
 object DbReset {
     const val THRESHOLD_BYTES = 1_073_741_824L
-    const val MIN_GAP_MS = 28_800_000L
+
+    /**
+     * One account's message db is reset at most once in this long (24 hours). Each account counts on its own; resets
+     * never overlap anyway, as refreshes run one by one under AccountManager's mutex.
+     */
+    const val ACCOUNT_GAP_MS = 86_400_000L
     const val BACKUP_KEEP_MS = 86_400_000L
 
     /** An account whose reset was rolled back is not reset again for this long (7 days). */
     const val ROLLED_BACK_GAP_MS = 604_800_000L
 
     private const val PREFIX = "db-reset-"
+    private const val LAST_FILE = "db-reset-last.txt"
     private const val ROLLED_BACK_FILE = "db-reset-rolled-back.txt"
     internal val FILES = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")
 
+    /** [lastResetAt] is this account's own last reset ([readLast]). */
     fun shouldReset(isBot: Boolean, dbBytes: Long, lastResetAt: Long, now: Long, rolledBackAt: Long): Boolean =
-        !isBot && dbBytes >= THRESHOLD_BYTES && now - lastResetAt >= MIN_GAP_MS &&
+        !isBot && dbBytes >= THRESHOLD_BYTES && now - lastResetAt >= ACCOUNT_GAP_MS &&
             (rolledBackAt == 0L || now - rolledBackAt >= ROLLED_BACK_GAP_MS)
 
-    private fun lastFile(rootDir: File) = File(File(rootDir, "tdlib"), "db-reset-last.txt")
+    /**
+     * When this account's message db was last reset: its stamp (accountDir/db-reset-last.txt), or the newest
+     * db-reset-<ms> backup folder when that is newer (a failed stamp write, or a reset made before 0.3.8, when the stamp
+     * was one for the whole app); 0 when never.
+     */
+    fun readLast(accountDir: File): Long {
+        val newestBackup = accountDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith(PREFIX) }
+            ?.mapNotNull { it.name.removePrefix(PREFIX).toLongOrNull() }
+            ?.maxOrNull() ?: 0L
+        return maxOf(readStamp(File(accountDir, LAST_FILE)), newestBackup)
+    }
 
-    fun readLast(rootDir: File): Long = readStamp(lastFile(rootDir))
-
-    fun writeLast(rootDir: File, at: Long) = writeStamp(lastFile(rootDir), at)
+    fun writeLast(accountDir: File, at: Long) = writeStamp(File(accountDir, LAST_FILE), at)
 
     /** When this account's reset was last rolled back (accountDir/db-reset-rolled-back.txt), 0 when never. */
     fun readRolledBack(accountDir: File): Long = readStamp(File(accountDir, ROLLED_BACK_FILE))

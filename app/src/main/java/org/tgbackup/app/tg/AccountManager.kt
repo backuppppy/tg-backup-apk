@@ -339,9 +339,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     /** When each account's reset was last rolled back, kept also in memory (a failed write must not allow a new reset). */
     private val rolledBackAt = ConcurrentHashMap<String, Long>()
 
-    /** The newest db reset in this app, kept also in memory (a failed write must not lift the 8-hour gap). */
-    @Volatile
-    private var lastResetInMemory = 0L
+    /** Each account's last db reset, kept also in memory (a failed stamp write must not lift its 24-hour gap). */
+    private val lastResetAt = ConcurrentHashMap<String, Long>()
 
     private fun markRolledBack(tag: String, id: String) {
         val at = System.currentTimeMillis()
@@ -355,7 +354,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     /**
      * Resets [old]'s message db when [DbReset.shouldReset] says so (a user account whose db.sqlite is big, at most once
-     * per [DbReset.MIN_GAP_MS] in the whole app). Called only after [old] reported a real Closed and before a new
+     * per [DbReset.ACCOUNT_GAP_MS] for that account; the caller holds [mutex], so two resets never overlap). Called only after [old] reported a real Closed and before a new
      * instance is created. Moves db.sqlite(+wal/shm) to a backup folder and empties files/; td.binlog is never touched.
      * Returns the backup folder, or null when nothing was reset.
      */
@@ -365,7 +364,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             val dbBytes = File(dir, "db/db.sqlite").length() // measured before anything moves
             facts.dbSizeMbBefore = dbBytes / MB
             val at = System.currentTimeMillis()
-            val last = maxOf(DbReset.readLast(rootDir), lastResetInMemory)
+            val last = maxOf(DbReset.readLast(dir), lastResetAt[id] ?: 0L)
             val rolledBack = maxOf(DbReset.readRolledBack(dir), rolledBackAt[id] ?: 0L)
             if (!DbReset.shouldReset(old.account.isBot, dbBytes, last, at, rolledBack)) return null
             safeStep { onStep("🔄 רענון: מאפס את מסד ההודעות של ${old.tag}") }
@@ -377,9 +376,9 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             }
             facts.dbReset = "true"
             facts.resetEvent = "ok"
-            lastResetInMemory = at
+            lastResetAt[id] = at
             try {
-                DbReset.writeLast(rootDir, at)
+                DbReset.writeLast(dir, at)
             } catch (e: Exception) {
                 log.warn("[${old.tag}] 🔄 שמירת זמן האיפוס נכשלה: ${e.message ?: e::class.simpleName}")
             }

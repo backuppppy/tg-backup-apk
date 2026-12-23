@@ -116,6 +116,9 @@ class AccountClient(
 
     /** True when no send is open or unanswered, so the instance can be replaced without losing a send. */
     fun isQuiet(): Boolean = quiet(pendingSends.size, abandonedSends.size)
+
+    /** Why this instance is not [isQuiet], for the refresh diagnostics; null when it is quiet. */
+    fun notQuietReason(): String? = notQuietText(tag, pendingSends.size, abandonedSends.size)
     /**
      * Answers that came before their waiter registered (a short race), with the time they came. One whose waiter had
      * already given up (a stuck or timed-out send) is never collected: [completeSend] drops those after [EARLY_KEEP_MS].
