@@ -33,7 +33,10 @@ data class AccountCache(
     val mediaBytes: Long,
     val dbBytes: Long,
     val backupBytes: Long,
-)
+) {
+    /** What this account takes on disk now (its login file aside). */
+    val totalBytes: Long get() = mediaBytes + dbBytes + backupBytes
+}
 
 /** Sizes on disk of one account directory (tdlib/<id>). Never throws: what cannot be read counts 0. */
 object CacheMeasure {
@@ -44,21 +47,28 @@ object CacheMeasure {
     fun backups(accountDir: File): Long =
         accountDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("db-reset-") }?.sumOf { sizeOf(it) } ?: 0L
 
+    /** Everything under the app's data folder: every account, the logs, the settings, the exports' work files. */
+    fun all(dataDir: File): Long = sizeOf(dataDir)
+
     private fun sizeOf(dir: File): Long =
         runCatching { dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
 }
 
-/** The Settings screen's lines: per account and in total, all in bytes. */
+/**
+ * The Settings screen's lines: per account (largest first) and in total, all in bytes. [diskBytes] is the whole data
+ * folder on disk now, measured, not a sum of limits.
+ */
 data class CacheReport(
     val limitMb: Long,
     val accounts: List<AccountCache>,
+    val diskBytes: Long = 0,
 ) {
     val mediaBytes: Long get() = accounts.sumOf { it.mediaBytes }
     val dbBytes: Long get() = accounts.sumOf { it.dbBytes }
     val backupBytes: Long get() = accounts.sumOf { it.backupBytes }
 
-    /** The most the accounts may keep together: the limit times the number of accounts. */
-    val maxTotalBytes: Long get() = CacheLimit.bytes(limitMb) * accounts.size
+    /** What the accounts take together now. */
+    val accountsBytes: Long get() = accounts.sumOf { it.totalBytes }
 }
 
 /** "1.5GB" / "320MB" for the screens. */

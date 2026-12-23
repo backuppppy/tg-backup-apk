@@ -16,8 +16,15 @@ class CacheScreenTest {
     }
 
     @Test
-    fun theSummaryMultipliesByAccounts() {
-        assertEquals("1.0GB × 19 חשבונות = עד 19.0GB בסך הכול", cacheSummary(1024, 19))
-        assertEquals("", cacheSummary(null, 19))
+    fun eachAccountShowsWhatItTakesAgainstTheLimit() {
+        val mb = org.tgbackup.app.tg.CacheLimit.MB
+        assertEquals(
+            "A — 310MB מתוך 1.0GB (מדיה 10MB · מסד הודעות 300MB)",
+            accountLine(org.tgbackup.app.tg.AccountCache("a", "A", false, 10 * mb, 300 * mb, 0), 1024),
+        )
+        assertEquals(
+            "B — 1.8GB מתוך 1.0GB ⚠️ מעל המגבלה (מדיה 100MB · מסד הודעות 1.5GB · גיבוי איפוס 200MB)",
+            accountLine(org.tgbackup.app.tg.AccountCache("b", "B", false, 100 * mb, 1500 * mb, 200 * mb), 1024),
+        )
     }
 }

@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.tgbackup.app.App
+import org.tgbackup.app.tg.AccountCache
 import org.tgbackup.app.tg.CacheLimit
 import org.tgbackup.app.tg.CacheReport
 import org.tgbackup.app.tg.formatBytes
@@ -49,14 +50,22 @@ internal fun limitMbOf(text: String, gb: Boolean): Long? {
     return Math.round(if (gb) n * 1024 else n)
 }
 
-/** "1.0GB × 19 חשבונות = עד 19.0GB בסך הכול". */
-internal fun cacheSummary(mb: Long?, accounts: Int): String =
-    if (mb == null) "" else "${formatBytes(mb * CacheLimit.MB)} × $accounts חשבונות = עד ${formatBytes(mb * CacheLimit.MB * accounts)} בסך הכול"
+/** One account's line: what it takes now, of its limit (media and db together), and of what. */
+internal fun accountLine(a: AccountCache, limitMb: Long): String {
+    val parts = buildList {
+        add("מדיה ${formatBytes(a.mediaBytes)}")
+        add("מסד הודעות ${formatBytes(a.dbBytes)}")
+        if (a.backupBytes > 0) add("גיבוי איפוס ${formatBytes(a.backupBytes)}")
+    }
+    // The limit is for media and db together; a reset backup goes by itself after 24 hours.
+    val over = if (a.mediaBytes + a.dbBytes > limitMb * CacheLimit.MB) " ⚠️ מעל המגבלה" else ""
+    return "${a.tag} — ${formatBytes(a.totalBytes)} מתוך ${formatBytes(limitMb * CacheLimit.MB)}$over (${parts.joinToString(" · ")})"
+}
 
 /**
- * Settings → מטמון: the limit each account may keep (media and message db together, in MB or GB), the most all
- * accounts may keep, the cache on the phone now (media, which can go without losing any app data, and the message
- * db), and "נקה מטמון עכשיו". The login (td.binlog) is never counted and never touched.
+ * Settings → מטמון: the data folder on the phone now, what each account takes (largest first) against the limit, the
+ * limit itself (media and message db together, in MB or GB) and "נקה מטמון עכשיו" (media goes, which loses no app
+ * data). The login (td.binlog) is never touched.
  */
 @Composable
 fun CacheScreen(onClose: () -> Unit) {
@@ -80,6 +89,24 @@ fun CacheScreen(onClose: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("מטמון", style = MaterialTheme.typography.titleLarge)
+                val r = report
+                val shownLimit = limitMbOf(text, gb) ?: saved
+                if (r == null) {
+                    Text("מודד…")
+                } else {
+                    Text("האפליקציה תופסת עכשיו בטלפון: ${formatBytes(r.diskBytes)}", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "מתוך זה החשבונות: ${formatBytes(r.accountsBytes)} — מדיה שאפשר למחוק בלי לאבד נתונים ${formatBytes(r.mediaBytes)}" +
+                            " · מסדי הודעות ${formatBytes(r.dbBytes)}" +
+                            if (r.backupBytes > 0) " · גיבויי איפוס (נמחקים לבד אחרי 24 שעות) ${formatBytes(r.backupBytes)}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text("כמה כל חשבון תופס עכשיו", style = MaterialTheme.typography.titleMedium)
+                    for (a in r.accounts) Text(accountLine(a, shownLimit), style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { confirmClean = true }) { Text("נקה מטמון עכשיו") }
+                }
+
+                Text("מגבלה", style = MaterialTheme.typography.titleMedium)
                 Text("כמה כל חשבון יכול לשמור (מדיה ומסד הודעות יחד)", style = MaterialTheme.typography.bodySmall)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -92,8 +119,6 @@ fun CacheScreen(onClose: () -> Unit) {
                     FilterChip(selected = !gb, onClick = { gb = false }, label = { Text("MB") })
                     FilterChip(selected = gb, onClick = { gb = true }, label = { Text("GB") })
                 }
-                val accounts = report?.accounts?.size ?: app.accounts.clients.value.size
-                Text(cacheSummary(limitMbOf(text, gb), accounts), fontWeight = FontWeight.SemiBold)
                 Text(
                     "כשחשבון עובר את המגבלה נמחקת קודם המדיה הישנה. אם מסד ההודעות לבד עובר אותה, הוא מתאפס ברענון הבא " +
                         "(לכל היותר פעם ביום לכל חשבון, עם גיבוי ל-24 שעות). ההתחברות לא נמחקת לעולם.",
@@ -116,25 +141,6 @@ fun CacheScreen(onClose: () -> Unit) {
                         }
                     }) { Text("שמור") }
                     TextButton(onClick = onClose) { Text("סגור") }
-                }
-
-                Text("מה יש עכשיו", style = MaterialTheme.typography.titleMedium)
-                val r = report
-                if (r == null) {
-                    Text("מודד…")
-                } else {
-                    Text("מדיה שאפשר למחוק בלי לאבד נתונים: ${formatBytes(r.mediaBytes)}")
-                    Text("מסדי הודעות: ${formatBytes(r.dbBytes)}")
-                    if (r.backupBytes > 0) Text("גיבויי איפוס (נמחקים לבד אחרי 24 שעות): ${formatBytes(r.backupBytes)}")
-                    for (a in r.accounts) {
-                        val parts = buildList {
-                            add("מדיה ${formatBytes(a.mediaBytes)}")
-                            add("מסד הודעות ${formatBytes(a.dbBytes)}")
-                            if (a.backupBytes > 0) add("גיבוי איפוס ${formatBytes(a.backupBytes)}")
-                        }
-                        Text("${a.tag} — ${parts.joinToString(" · ")}", style = MaterialTheme.typography.bodySmall)
-                    }
-                    OutlinedButton(onClick = { confirmClean = true }) { Text("נקה מטמון עכשיו") }
                 }
             }
         }

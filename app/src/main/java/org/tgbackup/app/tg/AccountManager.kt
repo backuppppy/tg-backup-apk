@@ -513,13 +513,17 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     // ── Settings → מטמון ──
 
-    /** Each account's cache on disk now (IO: call off the main thread). */
+    /**
+     * Each account's cache on disk now, largest first, and the whole data folder (IO, and a walk of every file: call off
+     * the main thread).
+     */
     fun cacheReport(): CacheReport = CacheReport(
         limitMb = CacheLimit.clampMb(cacheLimitMb),
         accounts = _clients.value.map { (id, c) ->
             val dir = dirFor(id)
             AccountCache(id, c.tag, c.account.isBot, CacheMeasure.media(dir), CacheMeasure.db(dir), CacheMeasure.backups(dir))
-        },
+        }.sortedByDescending { it.totalBytes },
+        diskBytes = CacheMeasure.all(rootDir),
     )
 
     /**

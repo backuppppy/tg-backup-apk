@@ -48,12 +48,14 @@ class CacheControlTest {
         assertEquals(120L, CacheMeasure.db(a))
         assertEquals(350L, CacheMeasure.media(a))
         assertEquals(40L, CacheMeasure.backups(a))
+        // The whole folder: the login and the stamp file count too.
+        assertEquals(120L + 7 + 350 + 40 + 3, CacheMeasure.all(a))
         // A missing directory is 0, never an error.
         assertEquals(0L, CacheMeasure.media(File(a, "nothing")))
     }
 
     @Test
-    fun theReportSumsAndMultipliesByAccounts() {
+    fun theReportSumsWhatEachAccountTakes() {
         val r = CacheReport(
             limitMb = 512,
             accounts = listOf(
@@ -64,7 +66,9 @@ class CacheControlTest {
         assertEquals(15 * mb, r.mediaBytes)
         assertEquals(301 * mb, r.dbBytes)
         assertEquals(2 * mb, r.backupBytes)
-        assertEquals(1024 * mb, r.maxTotalBytes)
+        assertEquals(310 * mb, r.accounts[0].totalBytes)
+        assertEquals(8 * mb, r.accounts[1].totalBytes)
+        assertEquals(318 * mb, r.accountsBytes)
     }
 
     @Test
