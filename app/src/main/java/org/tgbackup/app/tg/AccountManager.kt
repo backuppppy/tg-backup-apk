@@ -458,7 +458,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             safeStep { onStep("🔄 רענון: מנקה אחסון (${fresh.tag})") }
             cleanStorage(fresh, id, System.currentTimeMillis())?.let {
                 facts.optimizeDeletedFiles = it.first
-                facts.optimizeDeletedMb = it.second
+                facts.optimizeDeletedMb = it.second / MB
             }
         }
         log.success("[${fresh.tag}] 🔄 רענון הושלם ב-${(System.currentTimeMillis() - startedAt) / 1000} שנ' (Ready)")
@@ -467,7 +467,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
 
     /**
      * Runs [AccountClient.optimizeStorage] and waits for TDLib's answer up to [OPTIMIZE_WAIT_MS] (30 minutes; logged
-     * once after 2): a job must not start while TDLib still deletes files. Returns (deleted files, deleted MB) or null
+     * once after 2): a job must not start while TDLib still deletes files. Returns (deleted files, deleted bytes) or null
      * on a failure, which is only logged. The caller holds [mutex] and an open [gate] entry for [id], and checked
      * that [c] is quiet and no job uses it.
      */
@@ -500,7 +500,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
                     val st = r.getOrThrow()
                     lastOptimizeAt[id] = at
                     log.info("[${c.tag}] 🧹 $what — נמחקו ${st.count} קבצים (${st.size / MB} MB)")
-                    st.count to st.size / MB
+                    st.count to st.size
                 }
             }
         } catch (e: CancellationException) {
@@ -539,23 +539,47 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         return DbReset.shouldReset(false, CacheMeasure.db(dir), CacheLimit.bytes(cacheLimitMb), last, now, rolledBack)
     }
 
+    private val _cacheClean = MutableStateFlow(CacheCleanState())
+
+    /** "נקה מטמון עכשיו" as it goes: the account in hand, how many are done and how much was freed so far. */
+    val cacheClean: StateFlow<CacheCleanState> = _cacheClean.asStateFlow()
+
     /**
      * "נקה מטמון עכשיו": deletes every account's media (files used in the last 2 hours stay, so a running job keeps its
-     * file). The message db and td.binlog stay. An account in a refresh, stuck, or not connected is skipped. Returns
-     * (deleted files, deleted MB) in total.
+     * file). The message db and td.binlog stay. An account in a refresh, stuck, or not connected is skipped. Reports
+     * itself in [cacheClean] after each account (TDLib deletes an account's files in one call and tells nothing
+     * meanwhile). A second call while one runs does nothing. Returns the final state.
      */
-    suspend fun cleanCacheNow(): Pair<Int, Long> {
-        var files = 0
-        var mb = 0L
-        for ((id, c) in _clients.value) {
-            if (!c.isReady || gate.inProgress(id) || gate.isStuck(id)) continue
-            cleanStorage(c, id, System.currentTimeMillis(), size = 0, ttl = 0, what = "ניקוי מטמון")?.let { (n, m) ->
-                files += n
-                mb += m
-            }
+    suspend fun cleanCacheNow(now: () -> Long = System::currentTimeMillis): CacheCleanState {
+        val ids = _clients.value.keys.toList()
+        synchronized(_cacheClean) {
+            if (_cacheClean.value.running) return _cacheClean.value
+            _cacheClean.value = CacheCleanState(running = true, total = ids.size, startedAt = now())
         }
-        log.info("🧹 ניקוי מטמון לפי בקשה — נמחקו $files קבצים ($mb MB)")
-        return files to mb
+        try {
+            for (id in ids) {
+                val c = _clients.value[id]
+                _cacheClean.value = _cacheClean.value.copy(current = c?.tag ?: id)
+                val freed = if (c == null || !c.isReady || gate.inProgress(id) || gate.isStuck(id)) {
+                    null
+                } else {
+                    cleanStorage(c, id, now(), size = 0, ttl = 0, what = "ניקוי מטמון")
+                }
+                _cacheClean.value = _cacheClean.value.let { s ->
+                    s.copy(
+                        done = s.done + 1,
+                        files = s.files + (freed?.first ?: 0),
+                        freedBytes = s.freedBytes + (freed?.second ?: 0L),
+                        accounts = s.accounts + CacheCleanAccount(c?.tag ?: id, freed?.second ?: 0L, skipped = freed == null),
+                    )
+                }
+            }
+        } finally {
+            _cacheClean.value = _cacheClean.value.copy(running = false, current = null, finishedAt = now())
+        }
+        val s = _cacheClean.value
+        log.info("🧹 ניקוי מטמון לפי בקשה — נמחקו ${s.files} קבצים (${formatBytes(s.freedBytes)})")
+        return s
     }
 
     /** When each account's media was last checked against the cache limit (in memory). */

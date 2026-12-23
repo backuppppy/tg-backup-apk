@@ -71,6 +71,29 @@ data class CacheReport(
     val accountsBytes: Long get() = accounts.sumOf { it.totalBytes }
 }
 
+/** One account's part in "נקה מטמון עכשיו": what it freed, or [skipped] (not connected, in a refresh, or stuck). */
+data class CacheCleanAccount(val tag: String, val freedBytes: Long, val skipped: Boolean = false)
+
+/** "נקה מטמון עכשיו" as it goes ([running]) and once it ended ([finishedAt] > 0): updated after each account. */
+data class CacheCleanState(
+    val running: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0,
+    val current: String? = null,
+    val files: Int = 0,
+    val freedBytes: Long = 0,
+    val accounts: List<CacheCleanAccount> = emptyList(),
+    val startedAt: Long = 0,
+    val finishedAt: Long = 0,
+)
+
+/** The progress line: "מנקה את X (3/19) — נמחקו עד עכשיו 1.2GB", and at the end "הניקוי הסתיים — נמחקו …". */
+fun cleanProgressText(s: CacheCleanState): String = when {
+    s.running -> "מנקה${s.current?.let { " את $it" } ?: ""} (${minOf(s.done + 1, s.total)}/${s.total}) — נמחקו עד עכשיו ${formatBytes(s.freedBytes)} (${s.files} קבצים)"
+    s.finishedAt > 0 -> "הניקוי הסתיים — נמחקו ${formatBytes(s.freedBytes)} (${s.files} קבצים) מ-${s.accounts.count { it.freedBytes > 0 }} חשבונות"
+    else -> ""
+}
+
 /** "1.5GB" / "320MB" for the screens. */
 fun formatBytes(bytes: Long): String {
     val mb = bytes.coerceAtLeast(0) / CacheLimit.MB.toDouble()

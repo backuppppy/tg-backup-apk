@@ -27,4 +27,14 @@ class CacheScreenTest {
             accountLine(org.tgbackup.app.tg.AccountCache("b", "B", false, 100 * mb, 1500 * mb, 200 * mb), 1024),
         )
     }
+
+    @Test
+    fun aCleanLineShowsWhatAnAccountFreedOrThatItWasLeft() {
+        val mb = org.tgbackup.app.tg.CacheLimit.MB
+        assertEquals("שני — נמחקו 20MB", cleanAccountLine(org.tgbackup.app.tg.CacheCleanAccount("שני", 20 * mb)))
+        assertEquals(
+            "שני — לא נוקה (לא מחובר, באמצע רענון או שגיאה)",
+            cleanAccountLine(org.tgbackup.app.tg.CacheCleanAccount("שני", 0, skipped = true)),
+        )
+    }
 }

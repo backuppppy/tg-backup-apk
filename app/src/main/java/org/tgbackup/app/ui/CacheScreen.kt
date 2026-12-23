@@ -22,10 +22,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,8 +39,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.tgbackup.app.App
 import org.tgbackup.app.tg.AccountCache
+import org.tgbackup.app.tg.CacheCleanAccount
 import org.tgbackup.app.tg.CacheLimit
 import org.tgbackup.app.tg.CacheReport
+import org.tgbackup.app.tg.cleanProgressText
 import org.tgbackup.app.tg.formatBytes
 
 /** The field's MB from a number and a unit; null when it is not a positive number. */
@@ -62,6 +64,10 @@ internal fun accountLine(a: AccountCache, limitMb: Long): String {
     return "${a.tag} — ${formatBytes(a.totalBytes)} מתוך ${formatBytes(limitMb * CacheLimit.MB)}$over (${parts.joinToString(" · ")})"
 }
 
+/** One account's line in "נקה מטמון עכשיו": what it freed, or that it was left. */
+internal fun cleanAccountLine(a: CacheCleanAccount): String =
+    if (a.skipped) "${a.tag} — לא נוקה (לא מחובר, באמצע רענון או שגיאה)" else "${a.tag} — נמחקו ${formatBytes(a.freedBytes)}"
+
 /**
  * Settings → מטמון: the data folder on the phone now, what each account takes (largest first) against the limit, the
  * limit itself (media and message db together, in MB or GB) and "נקה מטמון עכשיו" (media goes, which loses no app
@@ -70,14 +76,16 @@ internal fun accountLine(a: AccountCache, limitMb: Long): String {
 @Composable
 fun CacheScreen(onClose: () -> Unit) {
     val app = App.instance
-    val scope = rememberCoroutineScope()
     val saved = app.store.config.value.cache.perAccountMb
     var gb by remember { mutableStateOf(saved % 1024 == 0L) }
     var text by remember { mutableStateOf((if (saved % 1024 == 0L) saved / 1024 else saved).toString()) }
     var error by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<CacheReport?>(null) }
     var confirmClean by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { report = withContext(Dispatchers.IO) { app.accounts.cacheReport() } }
+    // "נקה מטמון עכשיו" as it goes (after each account: TDLib deletes an account's files in one call). When it ends
+    // (and when the screen opens) the sizes are measured again, so the lines and totals show what is left.
+    val clean by app.accounts.cacheClean.collectAsState()
+    LaunchedEffect(clean.finishedAt) { report = withContext(Dispatchers.IO) { app.accounts.cacheReport() } }
     // The snackbar is under this full-screen dialog: what happened is written here instead.
     var status by remember { mutableStateOf<String?>(null) }
     val say: (String) -> Unit = { status = it }
@@ -103,7 +111,12 @@ fun CacheScreen(onClose: () -> Unit) {
                     )
                     Text("כמה כל חשבון תופס עכשיו", style = MaterialTheme.typography.titleMedium)
                     for (a in r.accounts) Text(accountLine(a, shownLimit), style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = { confirmClean = true }) { Text("נקה מטמון עכשיו") }
+                    OutlinedButton(onClick = { confirmClean = true }, enabled = !clean.running) { Text("נקה מטמון עכשיו") }
+                }
+                val progress = cleanProgressText(clean)
+                if (progress.isNotEmpty()) {
+                    Text(progress, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    for (a in clean.accounts) Text(cleanAccountLine(a), style = MaterialTheme.typography.bodySmall)
                 }
 
                 Text("מגבלה", style = MaterialTheme.typography.titleMedium)
@@ -159,15 +172,9 @@ fun CacheScreen(onClose: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmClean = false
-                    app.scope.launch {
-                        app.accounts.cleanCacheNow()
-                        val fresh = withContext(Dispatchers.IO) { app.accounts.cacheReport() }
-                        scope.launch {
-                            report = fresh
-                            say("הניקוי הסתיים — המספרים עודכנו")
-                        }
-                    }
-                    say("מנקה… (בלוג ייכתב כמה נמחק)")
+                    status = null
+                    // On the app's scope: closing this screen does not stop the clean.
+                    app.scope.launch { app.accounts.cleanCacheNow() }
                 }) { Text("אישור") }
             },
             dismissButton = { TextButton(onClick = { confirmClean = false }) { Text("ביטול") } },

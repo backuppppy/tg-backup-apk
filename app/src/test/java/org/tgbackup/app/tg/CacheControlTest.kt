@@ -85,4 +85,27 @@ class CacheControlTest {
         assertEquals(CacheSettings(1024), old.cache)
         assertEquals(CacheLimit.DEFAULT_MB, old.cache.perAccountMb)
     }
+
+    @Test
+    fun theCleanProgressReadsAsItGoesAndAtTheEnd() {
+        assertEquals("", cleanProgressText(CacheCleanState()))
+        val going = CacheCleanState(running = true, done = 2, total = 19, current = "שני", files = 40, freedBytes = 1536 * mb)
+        assertEquals("מנקה את שני (3/19) — נמחקו עד עכשיו 1.5GB (40 קבצים)", cleanProgressText(going))
+        val ended = going.copy(
+            running = false, done = 19, current = null, finishedAt = 5,
+            accounts = listOf(CacheCleanAccount("שני", 1536 * mb), CacheCleanAccount("A", 0), CacheCleanAccount("B", 0, skipped = true)),
+        )
+        assertEquals("הניקוי הסתיים — נמחקו 1.5GB (40 קבצים) מ-1 חשבונות", cleanProgressText(ended))
+    }
+
+    @Test
+    fun aCleanWithNoAccountsEndsAtOnce() = kotlinx.coroutines.runBlocking {
+        val root = Files.createTempDirectory("clean").toFile()
+        val m = AccountManager(root, org.tgbackup.app.engine.LogBus(root))
+        val s = m.cleanCacheNow { 7L }
+        assertFalse(s.running)
+        assertEquals(0, s.total)
+        assertEquals(7L, s.finishedAt)
+        assertEquals(s, m.cacheClean.value)
+    }
 }
