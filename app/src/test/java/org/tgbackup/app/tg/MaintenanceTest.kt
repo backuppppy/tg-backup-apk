@@ -10,6 +10,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MaintenanceTest {
+    private val LIMIT = CacheLimit.bytes(CacheLimit.DEFAULT_MB)
+
     private fun tmp(): File = Files.createTempDirectory("maint").toFile()
 
     private fun account(): File {
@@ -25,13 +27,13 @@ class MaintenanceTest {
 
     @Test
     fun noResetForBotOrSmallDb() {
-        assertFalse(DbReset.shouldReset(true, DbReset.THRESHOLD_BYTES * 2, 0, 1_000_000_000_000, 0))
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES - 1, 0, 1_000_000_000_000, 0))
+        assertFalse(DbReset.shouldReset(true, LIMIT * 2, LIMIT, 0, 1_000_000_000_000, 0))
+        assertFalse(DbReset.shouldReset(false, LIMIT - 1, LIMIT, 0, 1_000_000_000_000, 0))
     }
 
     @Test
     fun resetAtThreshold() {
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, 1_000_000_000_000, 0))
+        assertTrue(DbReset.shouldReset(false, LIMIT, LIMIT, 0, 1_000_000_000_000, 0))
     }
 
     @Test
@@ -43,8 +45,8 @@ class MaintenanceTest {
         assertTrue(File(a, "db-reset-last.txt").isFile)
         assertEquals(5_000_000L, DbReset.readLast(a))
         val last = DbReset.readLast(a)
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.ACCOUNT_GAP_MS - 1, 0))
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, last, last + DbReset.ACCOUNT_GAP_MS, 0))
+        assertFalse(DbReset.shouldReset(false, LIMIT, LIMIT, last, last + DbReset.ACCOUNT_GAP_MS - 1, 0))
+        assertTrue(DbReset.shouldReset(false, LIMIT, LIMIT, last, last + DbReset.ACCOUNT_GAP_MS, 0))
     }
 
     @Test
@@ -55,8 +57,8 @@ class MaintenanceTest {
         DbReset.writeLast(a, t)
         assertEquals(0L, DbReset.readLast(b))
         // Right after a's reset, b may be reset: the gap is no longer one for the whole app.
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, DbReset.readLast(b), t + 1, 0))
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, DbReset.readLast(a), t + 1, 0))
+        assertTrue(DbReset.shouldReset(false, LIMIT, LIMIT, DbReset.readLast(b), t + 1, 0))
+        assertFalse(DbReset.shouldReset(false, LIMIT, LIMIT, DbReset.readLast(a), t + 1, 0))
     }
 
     @Test
@@ -85,10 +87,10 @@ class MaintenanceTest {
         assertTrue(File(a, "db-reset-rolled-back.txt").isFile)
         val back = DbReset.readRolledBack(a)
         assertEquals(t, back)
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS - 1, back))
-        assertTrue(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, 0, t + DbReset.ROLLED_BACK_GAP_MS, back))
+        assertFalse(DbReset.shouldReset(false, LIMIT, LIMIT, 0, t + DbReset.ROLLED_BACK_GAP_MS - 1, back))
+        assertTrue(DbReset.shouldReset(false, LIMIT, LIMIT, 0, t + DbReset.ROLLED_BACK_GAP_MS, back))
         // The account's 24-hour gap still applies on its own.
-        assertFalse(DbReset.shouldReset(false, DbReset.THRESHOLD_BYTES, t + DbReset.ROLLED_BACK_GAP_MS, t + DbReset.ROLLED_BACK_GAP_MS, back))
+        assertFalse(DbReset.shouldReset(false, LIMIT, LIMIT, t + DbReset.ROLLED_BACK_GAP_MS, t + DbReset.ROLLED_BACK_GAP_MS, back))
         File(a, "db-reset-rolled-back.txt").writeText("junk")
         assertEquals(0L, DbReset.readRolledBack(a))
     }

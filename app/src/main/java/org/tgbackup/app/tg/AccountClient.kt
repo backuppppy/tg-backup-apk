@@ -671,14 +671,15 @@ class AccountClient(
     }
 
     /**
-     * Asks TDLib to delete cached files nobody used for [StorageClean.TTL_S] (files used in the last
-     * [StorageClean.IMMUNITY_S] are kept). Returns the statistics of what was deleted. Call only when [isQuiet] and
-     * no job uses the account.
+     * Asks TDLib to delete cached files nobody used for [ttl] seconds, then the oldest ones until the files take at most
+     * [size] bytes; files used in the last [StorageClean.IMMUNITY_S] are always kept (so a file a job is downloading or
+     * sending stays). Returns the statistics of what was deleted. Only media goes: the message db and td.binlog are
+     * never touched.
      */
-    suspend fun optimizeStorage(): Result<StorageStatistics> {
+    suspend fun optimizeStorage(size: Long = Long.MAX_VALUE, ttl: Int = StorageClean.TTL_S): Result<StorageStatistics> {
         val r = client.optimizeStorage(
-            Long.MAX_VALUE, // size
-            StorageClean.TTL_S, // ttl = 86_400
+            size, // the most the files may take after it (Long.MAX_VALUE: no size rule)
+            ttl, // files not used for this long go (Int.MAX_VALUE: no time rule)
             Int.MAX_VALUE, // count
             StorageClean.IMMUNITY_S, // immunityDelay = 7_200
             emptyArray(), // fileTypes

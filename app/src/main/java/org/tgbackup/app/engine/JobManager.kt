@@ -288,6 +288,8 @@ class JobManager(
             // The phase without the "waiting for the safe point" suffix (a flagged job never gets here).
             _statuses.value[jobId]?.phase?.startsWith(CAUGHT_UP_PHASE) == true &&
                 RefreshPolicy.caughtUpDue(counted, now, lastAttempt) -> CAUGHT_UP_REASON
+            // Settings → מטמון: an account's message db alone reached the limit; the refresh resets it.
+            ids != null && cacheDue(jobId, ids, now, lastAttempt) -> CACHE_REASON
             else -> return false
         }
         wantedSince[jobId] = now
@@ -295,6 +297,17 @@ class JobManager(
         refreshWanted.add(jobId)
         log.info("[$label] 🔄 רענון נדרש — סיבה: $reason | חשבונות: ${tags.joinToString()}")
         return true
+    }
+
+    /** Per job: when [cacheDue] last looked at its accounts' message dbs (it reads files: once in 5 minutes). */
+    private val cacheCheckedAt = ConcurrentHashMap<String, Long>()
+
+    /** Whether one of [ids] (stuck ones never count) has a message db to reset for the cache limit, after the back-off. */
+    private fun cacheDue(jobId: String, ids: List<String>, now: Long, lastAttempt: Long): Boolean {
+        if (lastAttempt != 0L && now - lastAttempt < RefreshPolicy.PERIODIC_BACKOFF_MS) return false
+        if (now - (cacheCheckedAt[jobId] ?: 0L) < CACHE_CHECK_MS) return false
+        cacheCheckedAt[jobId] = now
+        return ids.any { !accounts.gate.isStuck(it) && accounts.dbResetDue(it, now) }
     }
 
     /** Drops [jobId]'s periodic refresh state of the run (not [periodicAttemptAt]). */
@@ -869,6 +882,8 @@ private const val ALL_STUCK_WAIT_MS = 600_000L
 /** The reason of a running job's refresh, in the log and in AccountManager.runRefresh. */
 private const val PERIODIC_REASON = "12 שעות עבודה"
 private const val CAUGHT_UP_REASON = "מעודכן אחרי 5,000 הודעות"
+private const val CACHE_REASON = "מסד ההודעות עבר את מגבלת המטמון"
+private const val CACHE_CHECK_MS = 300_000L
 private const val CAUGHT_UP_PHASE = "מעודכן"
 
 /** Added to the card's phase while a refresh waits for the job's safe point. */

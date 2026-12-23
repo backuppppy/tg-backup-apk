@@ -69,7 +69,13 @@ data class Config(
     val autoResume: Set<String> = emptySet(),
     /** Why a job stopped by itself ("⛔ נעצרה: …"), shown on its card until it is started again or deleted. */
     val stopReasons: Map<String, String> = emptyMap(),
+    /** Settings → מטמון. */
+    val cache: CacheSettings = CacheSettings(),
 )
+
+/** How much cache (media and message db together) each account may keep, in MB (see tg.CacheLimit). */
+@Serializable
+data class CacheSettings(val perAccountMb: Long = 1024)
 
 /** Persistent per-job progress, in Telegram server message ids (the ids shown in t.me links). */
 @Serializable

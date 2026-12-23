@@ -81,6 +81,8 @@ fun SettingsScreen() {
     val context = LocalContext.current
     val pm = context.getSystemService(PowerManager::class.java)
     var ignoring by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
+    var showCache by remember { mutableStateOf(false) }
+    if (showCache) CacheScreen(onClose = { showCache = false })
     LifecycleResumeEffect(Unit) {
         ignoring = pm.isIgnoringBatteryOptimizations(context.packageName)
         onPauseOrDispose { }
@@ -113,6 +115,13 @@ fun SettingsScreen() {
                     "ב-Xiaomi / Samsung / Huawei יש גם הגדרת 'הפעלה אוטומטית' או 'אפליקציות ישנות' — כדאי לאשר שם את TG Backup.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("מטמון", style = MaterialTheme.typography.titleMedium)
+                Text("כמה מקום כל חשבון שומר בטלפון, כמה תופס עכשיו, וניקוי.", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { showCache = true }) { Text("הגדרות מטמון") }
             }
         }
         Card(Modifier.fillMaxWidth()) {

@@ -39,6 +39,10 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     /** Open and stuck refreshes per account id (in memory only: a restart forgets a stuck account). */
     val gate = RefreshGate<String>()
 
+    /** Settings → מטמון: how much media and message db each account may keep (the app sets it from its config). */
+    @Volatile
+    var cacheLimitMb: Long = CacheLimit.DEFAULT_MB
+
     /** Set when the app is closing: a refresh that already closed an instance does not open a new one. */
     @Volatile
     var shuttingDown = false
@@ -366,10 +370,12 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             val at = System.currentTimeMillis()
             val last = maxOf(DbReset.readLast(dir), lastResetAt[id] ?: 0L)
             val rolledBack = maxOf(DbReset.readRolledBack(dir), rolledBackAt[id] ?: 0L)
-            if (!DbReset.shouldReset(old.account.isBot, dbBytes, last, at, rolledBack)) return null
+            if (!DbReset.shouldReset(old.account.isBot, dbBytes, CacheLimit.bytes(cacheLimitMb), last, at, rolledBack)) return null
             safeStep { onStep("🔄 רענון: מאפס את מסד ההודעות של ${old.tag}") }
             val backup = DbReset.backup(dir, at, note = { log.error("[${old.tag}] 🔄 $it") })
             if (backup == null) {
+                // Not tried again for a day (in memory): the cache limit's refresh would otherwise come back every 30 minutes.
+                lastResetAt[id] = at
                 facts.resetEvent = "skipped_rename_failed"
                 log.warn("[${old.tag}] 🔄 איפוס מסד ההודעות בוטל — העברת הקבצים לגיבוי נכשלה (הכל הוחזר למקומו)")
                 return null
@@ -465,41 +471,110 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
      * on a failure, which is only logged. The caller holds [mutex] and an open [gate] entry for [id], and checked
      * that [c] is quiet and no job uses it.
      */
-    private suspend fun cleanStorage(c: AccountClient, id: String, at: Long): Pair<Int, Long>? {
+    private suspend fun cleanStorage(
+        c: AccountClient, id: String, at: Long,
+        size: Long = Long.MAX_VALUE, ttl: Int = StorageClean.TTL_S, what: String = "ניקוי אחסון",
+    ): Pair<Int, Long>? {
         return try {
             val r = coroutineScope {
                 val slow = launch {
                     delay(OPTIMIZE_SLOW_MS)
-                    log.warn("[${c.tag}] 🧹 ניקוי אחסון עדיין רץ אחרי 2 דק' — ממתין לסיומו (עד 30 דק')")
+                    log.warn("[${c.tag}] 🧹 $what עדיין רץ אחרי 2 דק' — ממתין לסיומו (עד 30 דק')")
                 }
                 try {
-                    withTimeoutOrNull(OPTIMIZE_WAIT_MS) { c.optimizeStorage() }
+                    withTimeoutOrNull(OPTIMIZE_WAIT_MS) { c.optimizeStorage(size, ttl) }
                 } finally {
                     slow.cancel()
                 }
             }
             when {
                 r == null -> {
-                    log.warn("[${c.tag}] 🧹 ניקוי אחסון לא הסתיים תוך 30 דק'")
+                    log.warn("[${c.tag}] 🧹 $what לא הסתיים תוך 30 דק'")
                     null
                 }
                 r.isFailure -> {
-                    log.warn("[${c.tag}] 🧹 ניקוי אחסון נכשל: ${r.exceptionOrNull()?.message}")
+                    log.warn("[${c.tag}] 🧹 $what נכשל: ${r.exceptionOrNull()?.message}")
                     null
                 }
                 else -> {
                     val st = r.getOrThrow()
                     lastOptimizeAt[id] = at
-                    log.info("[${c.tag}] 🧹 ניקוי אחסון — נמחקו ${st.count} קבצים (${st.size / MB} MB)")
+                    log.info("[${c.tag}] 🧹 $what — נמחקו ${st.count} קבצים (${st.size / MB} MB)")
                     st.count to st.size / MB
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("[${c.tag}] 🧹 ניקוי אחסון נכשל: ${e.message ?: e::class.simpleName}")
+            log.warn("[${c.tag}] 🧹 $what נכשל: ${e.message ?: e::class.simpleName}")
             null
         }
+    }
+
+    // ── Settings → מטמון ──
+
+    /** Each account's cache on disk now (IO: call off the main thread). */
+    fun cacheReport(): CacheReport = CacheReport(
+        limitMb = CacheLimit.clampMb(cacheLimitMb),
+        accounts = _clients.value.map { (id, c) ->
+            val dir = dirFor(id)
+            AccountCache(id, c.tag, c.account.isBot, CacheMeasure.media(dir), CacheMeasure.db(dir), CacheMeasure.backups(dir))
+        },
+    )
+
+    /**
+     * Whether [id]'s message db alone reached the cache limit and may be reset now (the same rule as the reset itself):
+     * a running job then refreshes its accounts at a safe point, so the reset does not wait for a stop.
+     */
+    fun dbResetDue(id: String, now: Long = System.currentTimeMillis()): Boolean {
+        val c = _clients.value[id] ?: return false
+        if (c.account.isBot || gate.isStuck(id)) return false
+        val dir = dirFor(id)
+        val last = maxOf(DbReset.readLast(dir), lastResetAt[id] ?: 0L)
+        val rolledBack = maxOf(DbReset.readRolledBack(dir), rolledBackAt[id] ?: 0L)
+        return DbReset.shouldReset(false, CacheMeasure.db(dir), CacheLimit.bytes(cacheLimitMb), last, now, rolledBack)
+    }
+
+    /**
+     * "נקה מטמון עכשיו": deletes every account's media (files used in the last 2 hours stay, so a running job keeps its
+     * file). The message db and td.binlog stay. An account in a refresh, stuck, or not connected is skipped. Returns
+     * (deleted files, deleted MB) in total.
+     */
+    suspend fun cleanCacheNow(): Pair<Int, Long> {
+        var files = 0
+        var mb = 0L
+        for ((id, c) in _clients.value) {
+            if (!c.isReady || gate.inProgress(id) || gate.isStuck(id)) continue
+            cleanStorage(c, id, System.currentTimeMillis(), size = 0, ttl = 0, what = "ניקוי מטמון")?.let { (n, m) ->
+                files += n
+                mb += m
+            }
+        }
+        log.info("🧹 ניקוי מטמון לפי בקשה — נמחקו $files קבצים ($mb MB)")
+        return files to mb
+    }
+
+    /** When each account's media was last checked against the cache limit (in memory). */
+    private val limitCheckedAt = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Keeps [id]'s media within the cache limit: when media and db together are over it, the oldest media goes until it
+     * fits (files used in the last 2 hours stay). Also while a job uses the account: no send or download loses its file.
+     * Checked at most once an hour per account. A message db over the limit is reset at its next refresh instead.
+     */
+    internal suspend fun enforceLimit(id: String, now: Long) {
+        if (now - (limitCheckedAt[id] ?: 0L) < LIMIT_CHECK_MS) return
+        val c = _clients.value[id] ?: return
+        if (!c.isReady || gate.inProgress(id) || gate.isStuck(id)) return
+        limitCheckedAt[id] = now
+        val dir = dirFor(id)
+        val limit = CacheLimit.bytes(cacheLimitMb)
+        val media = CacheMeasure.media(dir)
+        val db = CacheMeasure.db(dir)
+        if (!CacheLimit.mediaOver(limit, media, db)) return
+        val target = CacheLimit.mediaTarget(limit, db)
+        log.info("[${c.tag}] 🧹 המטמון (${formatBytes(media + db)}) מעל המגבלה (${formatBytes(limit)}) — מוחק מדיה ישנה עד ${formatBytes(target)}")
+        cleanStorage(c, id, now, size = target, ttl = Int.MAX_VALUE, what = "ניקוי מטמון לפי המגבלה")
     }
 
     // ── Daily maintenance of idle accounts ──
@@ -541,6 +616,13 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     ) {
         if (shuttingDown) return
         for (id in ids) {
+            try {
+                enforceLimit(id, now)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log.warn("[${_clients.value[id]?.tag ?: id}] 🧹 בדיקת מגבלת המטמון נכשלה: ${e.message ?: e::class.simpleName}")
+            }
             try {
                 maintainOne(id, isBusy, now)
             } catch (e: CancellationException) {
@@ -611,6 +693,7 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
         const val OPTIMIZE_SLOW_MS = 120_000L
         const val WARM_UP_MS = 600_000L
         const val NOT_QUIET_RETRY_MS = 3_600_000L
+        const val LIMIT_CHECK_MS = 3_600_000L
         const val MB = 1_048_576L
     }
 }

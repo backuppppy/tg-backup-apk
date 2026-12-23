@@ -4,8 +4,6 @@ import java.io.File
 
 /** Pure file-level helpers for resetting the message database (db.sqlite). No TDLib here. */
 object DbReset {
-    const val THRESHOLD_BYTES = 1_073_741_824L
-
     /**
      * One account's message db is reset at most once in this long (24 hours). Each account counts on its own; resets
      * never overlap anyway, as refreshes run one by one under AccountManager's mutex.
@@ -21,9 +19,12 @@ object DbReset {
     private const val ROLLED_BACK_FILE = "db-reset-rolled-back.txt"
     internal val FILES = listOf("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")
 
-    /** [lastResetAt] is this account's own last reset ([readLast]). */
-    fun shouldReset(isBot: Boolean, dbBytes: Long, lastResetAt: Long, now: Long, rolledBackAt: Long): Boolean =
-        !isBot && dbBytes >= THRESHOLD_BYTES && now - lastResetAt >= ACCOUNT_GAP_MS &&
+    /**
+     * A user account whose message db alone reached [limitBytes] (Settings → מטמון, [CacheLimit.bytes]). [lastResetAt] is
+     * this account's own last reset ([readLast]).
+     */
+    fun shouldReset(isBot: Boolean, dbBytes: Long, limitBytes: Long, lastResetAt: Long, now: Long, rolledBackAt: Long): Boolean =
+        !isBot && dbBytes >= limitBytes && now - lastResetAt >= ACCOUNT_GAP_MS &&
             (rolledBackAt == 0L || now - rolledBackAt >= ROLLED_BACK_GAP_MS)
 
     /**

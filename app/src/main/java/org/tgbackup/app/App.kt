@@ -71,6 +71,10 @@ class App : Application() {
         scope.launch {
             store.config.map { it.accounts }.distinctUntilChanged().collect { accounts.sync(it) }
         }
+        // Settings → מטמון: the limit each account may keep.
+        scope.launch {
+            store.config.map { it.cache.perAccountMb }.distinctUntilChanged().collect { accounts.cacheLimitMb = it }
+        }
         // The source's latest id of every job ("מתוך Y" on its card), read without running it: once per client
         // instance, when it first logs in (which is also how a saved session comes back after launch, and a refreshed
         // one after its refresh). A map change (another account's refresh) does not read again for instances already
