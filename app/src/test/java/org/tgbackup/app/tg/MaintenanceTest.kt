@@ -316,4 +316,12 @@ class MaintenanceTest {
         assertEquals("main", File(a, "db/db.sqlite").readText())
         assertFalse(b.exists())
     }
+
+    @Test
+    fun anIdleAccountOverTheCacheLimitIsRefreshedWithoutWaitingADay() {
+        assertEquals(IdleRefresh.CACHE_REASON, IdleRefresh.reason(dbResetDue = true, instanceAgeMs = 0))
+        assertEquals(IdleRefresh.CACHE_REASON, IdleRefresh.reason(dbResetDue = true, instanceAgeMs = IdleRefresh.AGE_MS))
+        assertEquals(IdleRefresh.AGE_REASON, IdleRefresh.reason(dbResetDue = false, instanceAgeMs = IdleRefresh.AGE_MS))
+        assertEquals(null, IdleRefresh.reason(dbResetDue = false, instanceAgeMs = IdleRefresh.AGE_MS - 1))
+    }
 }

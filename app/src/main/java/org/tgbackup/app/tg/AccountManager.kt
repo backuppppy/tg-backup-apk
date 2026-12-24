@@ -602,7 +602,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     /**
      * Keeps [id]'s media within the cache limit: when media and db together are over it, the oldest media goes until it
      * fits (files used in the last 2 hours stay). Also while a job uses the account: no send or download loses its file.
-     * Checked at most once an hour per account. A message db over the limit is reset at its next refresh instead.
+     * Checked at most once an hour per account. A message db over the limit is reset at its next refresh instead: a
+     * job's, or for an idle account the maintenance's (see [IdleRefresh.reason]).
      */
     internal suspend fun enforceLimit(id: String, now: Long) {
         if (now - (limitCheckedAt[id] ?: 0L) < LIMIT_CHECK_MS) return
@@ -628,8 +629,8 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
     internal val idleRefreshStarts = AtomicInteger()
 
     /**
-     * Every [IdleRefresh.TICK_MS] (first after [IdleRefresh.FIRST_MS]): refreshes an idle account whose instance is 24
-     * hours old, otherwise cleans its storage once a day, and deletes db-reset backups older than 24 hours.
+     * Every [IdleRefresh.TICK_MS] (first after [IdleRefresh.FIRST_MS]): refreshes an idle account whose message db is
+     * over the cache limit (and resets it) or whose instance is 24 hours old, otherwise cleans its storage once a day, and deletes db-reset backups older than 24 hours.
      * [isBusy] is JobManager's "a job (or an export) uses this account".
      */
     fun startMaintenance(
@@ -696,10 +697,12 @@ class AccountManager(private val rootDir: File, private val log: LogBus, private
             notQuietUntil[id] = now + NOT_QUIET_RETRY_MS
             return
         }
-        if (now - c.usage.createdAt >= IdleRefresh.AGE_MS) {
+        // A message db over the cache limit is reset in this refresh (the same reset, backup and roll-back as a job's).
+        val reason = IdleRefresh.reason(dbResetDue(id, now), now - c.usage.createdAt)
+        if (reason != null) {
             if (beginRefresh(listOf(id)).isEmpty()) return
             idleRefreshStarts.incrementAndGet()
-            runRefresh(listOf(id), "חשבון פנוי 24 שעות", isBusy, RefreshPolicy::notFresh)
+            runRefresh(listOf(id), reason, isBusy, RefreshPolicy::notFresh)
             return
         }
         val last = lastOptimizeAt[id] ?: c.usage.createdAt

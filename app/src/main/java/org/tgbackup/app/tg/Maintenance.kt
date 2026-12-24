@@ -198,4 +198,19 @@ object IdleRefresh {
     const val AGE_MS = 86_400_000L
     const val TICK_MS = 600_000L
     const val FIRST_MS = 3_600_000L
+
+    const val AGE_REASON = "חשבון פנוי 24 שעות"
+    const val CACHE_REASON = "מסד ההודעות עבר את מגבלת המטמון (חשבון פנוי)"
+
+    /**
+     * Why an idle account (no running job uses it, no open send) is refreshed now, or null: its message db is over the
+     * cache limit and may be reset ([dbResetDue], with the reset's own rule: a user account, at most once a day, not
+     * after a roll-back), so it does not wait for its instance to be a day old (every restart and update starts that
+     * day again); or its instance is [AGE_MS] old.
+     */
+    fun reason(dbResetDue: Boolean, instanceAgeMs: Long): String? = when {
+        dbResetDue -> CACHE_REASON
+        instanceAgeMs >= AGE_MS -> AGE_REASON
+        else -> null
+    }
 }
